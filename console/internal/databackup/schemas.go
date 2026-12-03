@@ -88,7 +88,9 @@ func DumpServiceSchemas(ctx context.Context, e Env, w io.Writer) ([]string, erro
 	if len(schemas) == 0 {
 		return nil, nil
 	}
-	argv := []string{"pg_dump", "--format=custom", "--dbname=" + postgresDB}
+	// The Engine's catalogue cache (names read from the customer's databases)
+	// is left out: its tables are dumped, its rows are not. It is read again.
+	argv := []string{"pg_dump", "--format=custom", "--dbname=" + postgresDB, "--exclude-table-data=engine.catalog_*"}
 	for _, s := range schemas {
 		argv = append(argv, "--schema="+s)
 	}

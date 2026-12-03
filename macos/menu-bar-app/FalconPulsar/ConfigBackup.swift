@@ -624,7 +624,8 @@ enum ConfigBackup {
             if !n.out.isEmpty && n.out != "0" { schemas.append(s.schema) }
         }
         if schemas.isEmpty { return [] }
-        let run = dockerIO(["exec", postgresContainer, "pg_dump", "--format=custom", "--dbname=\(postgresDB)"]
+        let run = dockerIO(["exec", postgresContainer, "pg_dump", "--format=custom", "--dbname=\(postgresDB)",
+                             "--exclude-table-data=engine.catalog_*"]
                            + schemas.map { "--schema=\($0)" }, stdoutPath: path)
         guard run.status == 0 else {
             try? FileManager.default.removeItem(atPath: path)

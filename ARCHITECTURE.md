@@ -491,7 +491,9 @@ schemas in the dump; a schema with no table is not dumped.
   service finds an empty record and copies the file in on its next start.
   `fp restore` does the same for a data backup with no database dump in it.
 
-The catalog cache (`catalog-cache.db`) is not carried: it is rebuilt.
+The Engine's catalogue cache (tables `engine.catalog_*`) travels as empty
+tables (`--exclude-table-data`): its rows are read again from the customer's
+databases.
 
 ### Phase B — server-side `/api/v1/admin/backup` (planned)
 

@@ -247,6 +247,7 @@ func TestAllImplementationsHandleTheDatabaseSchemas(t *testing.T) {
 		"database_schemas",
 		"_pre_restore_",
 		"--format=custom",
+		"--exclude-table-data=engine.catalog_*",
 		"--exit-on-error",
 		"--single-transaction",
 		"db_fp-agentics.db",

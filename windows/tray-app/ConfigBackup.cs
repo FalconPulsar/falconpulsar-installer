@@ -642,7 +642,7 @@ namespace FalconPulsar.Tray
             try
             {
                 var (exitCode, output) = await RunInDistroAsync(
-                    $"umask 077; docker exec {PostgresContainer} pg_dump --format=custom --dbname={PostgresDb}"
+                    $"umask 077; docker exec {PostgresContainer} pg_dump --format=custom --dbname={PostgresDb} '--exclude-table-data=engine.catalog_*'"
                     + SchemaFlags(schemas) + $" > {ShellQuote(tmp)}");
                 if (exitCode != 0) throw new BackupException("dump: " + OneLine(output));
                 File.Copy(HostPathForLinuxPath(tmp), hostDst, overwrite: true);
