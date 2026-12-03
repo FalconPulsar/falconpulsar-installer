@@ -732,6 +732,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .trimmingCharacters(in: .whitespaces).lowercased() == "true"
     }
 
+    /// The database (compose profile "postgres"), off by default. It has no
+    /// flag: "postgres" in COMPOSE_PROFILES is the switch.
+    private var postgresEnabled: Bool {
+        let raw = (envValue("COMPOSE_PROFILES") ?? "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        for part in raw.components(separatedBy: ",") {
+            if part.trimmingCharacters(in: .whitespaces).lowercased() == "postgres" { return true }
+        }
+        return false
+    }
+
     /// Outside assistant service (compose profile "mcp"), on by default.
     /// "mcp" in COMPOSE_PROFILES is the switch compose reads; the installer
     /// keeps it in step with FP_MCP_ENABLED, and FP_MCP_ENABLED=false wins
@@ -845,6 +856,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if engineEnabled { args += ["--profile", "engine"] }
         if copilotEnabled { args += ["--profile", "copilot"] }
         if mcpEnabled { args += ["--profile", "mcp"] }
+        if postgresEnabled { args += ["--profile", "postgres"] }
         return args
     }
 
@@ -2108,7 +2120,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // everything regardless of the current enable state. Do NOT swap this
         // for composeProfileArgs() (which gates --profile engine on the live
         // enable flag); this mirrors the shared uninstall strategy.
-        let teardownProfiles = ["--profile", "ai", "--profile", "engine", "--profile", "copilot", "--profile", "mcp"]
+        let teardownProfiles = ["--profile", "ai", "--profile", "engine", "--profile", "copilot", "--profile", "mcp", "--profile", "postgres"]
 
         // 1. compose down (plus --volumes on purge).
         var downArgs = ["compose"] + teardownProfiles + ["down", "--remove-orphans"]

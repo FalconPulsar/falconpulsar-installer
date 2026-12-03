@@ -475,6 +475,11 @@ func composeProfileArgs() []string {
 	if MCPEnabled() {
 		args = append(args, "--profile", "mcp")
 	}
+	// And for the database: a skipped database would stay on its old image,
+	// or stay up through a stop.
+	if PostgresEnabled() {
+		args = append(args, "--profile", "postgres")
+	}
 	return args
 }
 

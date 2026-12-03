@@ -296,3 +296,53 @@ func TestSanitizeKeepsTargetMCPTokenWhenBackupLacksIt(t *testing.T) {
 		}
 	}
 }
+
+// TestSanitizeKeepsTargetDatabasePasswords: PostgreSQL keeps its passwords in
+// its own data, which a configuration restore does not touch. The restored
+// .env must therefore keep the TARGET's database passwords, or every service
+// is locked out of the database that is already there. A target with none
+// (the database was never set up there) takes the backup's.
+func TestSanitizeKeepsTargetDatabasePasswords(t *testing.T) {
+	keys := []string{"FP_PG_ADMIN_PASSWORD", "FP_PG_GATEWAY_PASSWORD", "FP_PG_ENGINE_PASSWORD", "FP_PG_COPILOT_PASSWORD"}
+	backup := ""
+	for _, k := range keys {
+		backup += k + "=from-backup\n"
+	}
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, ".env")
+	target := "FP_UID=1000\n"
+	for _, k := range keys {
+		target += k + "=from-target\n"
+	}
+	if err := os.WriteFile(p, []byte(target), 0600); err != nil {
+		t.Fatal(err)
+	}
+	preserved := readEnvValues(p, append(append([]string{}, machineSpecificEnvKeys...), keepIfMissingEnvKeys...))
+	if err := os.WriteFile(p, []byte("FP_UID=1000\n"+backup), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sanitizeRestoredEnv(p, preserved)
+	got := mustRead(t, p)
+	for _, k := range keys {
+		if !strings.Contains(got, k+"=from-target\n") || strings.Count(got, k+"=") != 1 {
+			t.Errorf("%s: the target's value was not kept:\n%s", k, got)
+		}
+	}
+
+	// A target that never had the database: the backup's values stay.
+	if err := os.WriteFile(p, []byte("FP_UID=1000\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	preserved = readEnvValues(p, append(append([]string{}, machineSpecificEnvKeys...), keepIfMissingEnvKeys...))
+	if err := os.WriteFile(p, []byte("FP_UID=1000\n"+backup), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sanitizeRestoredEnv(p, preserved)
+	got = mustRead(t, p)
+	for _, k := range keys {
+		if !strings.Contains(got, k+"=from-backup\n") {
+			t.Errorf("%s: the backup's value was lost on a target without one:\n%s", k, got)
+		}
+	}
+}

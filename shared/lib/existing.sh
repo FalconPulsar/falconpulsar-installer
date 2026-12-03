@@ -96,7 +96,7 @@ fp_detect_existing_install() {
 # "container name is already in use" — while a project-scoped `compose down`
 # cannot see it. Its omission is exactly what let that orphan slip past phantom
 # detection and break the upgrade.
-FP_RESERVED_CONTAINER_NAMES="falconpulsar-core falconpulsar-ui falconpulsar-ai-gateway falconpulsar-ai-engine falconpulsar-copilot falconpulsar-mcp"
+FP_RESERVED_CONTAINER_NAMES="falconpulsar-core falconpulsar-ui falconpulsar-ai-gateway falconpulsar-ai-engine falconpulsar-copilot falconpulsar-mcp falconpulsar-postgres"
 
 FP_PHANTOM_CONTAINERS=()
 fp_detect_phantom_containers() {
@@ -322,7 +322,7 @@ fp_apply_existing_action() {
                 # pre-mandatory-gateway stacks, "engine" for the optional
                 # ai-engine (without it the engine is left Up, stranding the
                 # network and blocking the recreate below).
-                ( cd "$home" && docker compose --profile ai --profile engine --profile copilot --profile mcp down 2>/dev/null ) || true
+                ( cd "$home" && docker compose --profile ai --profile engine --profile copilot --profile mcp --profile postgres down 2>/dev/null ) || true
             fi
             ;;
         fresh)
@@ -330,7 +330,7 @@ fp_apply_existing_action() {
             if [ -f "${home}/compose.yml" ]; then
                 # --profile ai --profile engine: see the reinstall note above —
                 # both profiles so the ai-engine is torn down too.
-                ( cd "$home" && docker compose --profile ai --profile engine --profile copilot --profile mcp down --remove-orphans --volumes 2>/dev/null ) || true
+                ( cd "$home" && docker compose --profile ai --profile engine --profile copilot --profile mcp --profile postgres down --remove-orphans --volumes 2>/dev/null ) || true
             fi
             # Best-effort image + orphan volume cleanup.
             # Image removal is gated by FP_REMOVE_CACHED_IMAGES so the user
@@ -641,6 +641,10 @@ fp_try_upgrade_fastpath() {
         # FP_MCP_ENABLED=false). The profile list built below then starts or
         # leaves out the container to match.
         fp_migrate_mcp_setting "${home}/.env"
+        # The database's passwords: minted when absent, even while the
+        # "postgres" profile is off, so turning it on later is only a
+        # COMPOSE_PROFILES change. Never replaced (see common.sh).
+        fp_ensure_pg_passwords "${home}/.env"
         if ! grep -q '^FP_CONFIRM_SECRET=.' "${home}/.env"; then
             local confirm_secret
             if command -v openssl >/dev/null 2>&1; then
@@ -789,6 +793,11 @@ fp_try_upgrade_fastpath() {
     # The outside assistant service is on when "mcp" is in the .env's
     # COMPOSE_PROFILES, which the migration above keeps in step with
     # FP_MCP_ENABLED. Same reason as copilot above.
+    # The database has no flag: it is on when "postgres" is in the .env's
+    # COMPOSE_PROFILES.
+    if fp_env_has_profile "${home}/.env" postgres; then
+        _fp_profiles="${_fp_profiles} --profile postgres"
+    fi
     if fp_env_has_profile "${home}/.env" mcp; then
         _fp_profiles="${_fp_profiles} --profile mcp"
     elif cd "$home" 2>/dev/null; then

@@ -113,6 +113,12 @@ func MCPEnabled() bool {
 	return profileListHas(env["COMPOSE_PROFILES"], "mcp")
 }
 
+// PostgresEnabled reports whether the database (compose profile "postgres")
+// is switched on. It has no flag: the profile list is the switch.
+func PostgresEnabled() bool {
+	return profileListHas(parseEnvFile()["COMPOSE_PROFILES"], "postgres")
+}
+
 // mcpSwitchedOff reports whether a FP_MCP_ENABLED value turns the outside
 // assistant service off. Only "false" does (any case, spaces and quotes
 // ignored); absent or anything else means on. Matches fp_mcp_value_is_off

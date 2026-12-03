@@ -222,6 +222,16 @@ else
         done
     fi
 
+    # The database's volume (compose profile "postgres"). The compose down
+    # above names only the "ai" profile, so its --volumes does not reach it.
+    # A volume left behind would be found by the next install, whose new
+    # passwords would not open it.
+    if [ "`$PURGE" = "1" ]; then
+        if docker volume rm falconpulsar-postgres-data >/dev/null 2>&1; then
+            echo '[info] removed the database volume falconpulsar-postgres-data'
+        fi
+    fi
+
     # Generic falconpulsar/* image cleanup (covers images not referenced
     # by the current compose.yml -- stale tags from prior versions).
     MATCHES=`$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^falconpulsar/')

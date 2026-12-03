@@ -164,6 +164,11 @@ func componentsForCheck() []componentSpec {
 		specs = append(specs,
 			componentSpec{displayName: "Outside assistant service", containerName: "falconpulsar-mcp", imageBaseName: "mcp"})
 	}
+	// The database: only when its "postgres" profile is on.
+	if PostgresEnabled() {
+		specs = append(specs,
+			componentSpec{displayName: "Database", containerName: "falconpulsar-postgres", imageBaseName: "postgres"})
+	}
 	return specs
 }
 
@@ -272,6 +277,14 @@ func componentImageRef(registry, tag, component string) string {
 	}
 	if component == "mcp" {
 		if override := envFromDotEnv("FP_MCP_IMAGE_TAG"); override != "" {
+			tag = override
+		}
+	}
+	// The database image has no stack version: compose runs
+	// FP_POSTGRES_IMAGE_TAG, or "latest" when that is unset.
+	if component == "postgres" {
+		tag = "latest"
+		if override := envFromDotEnv("FP_POSTGRES_IMAGE_TAG"); override != "" {
 			tag = override
 		}
 	}

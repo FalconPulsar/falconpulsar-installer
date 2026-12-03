@@ -320,6 +320,12 @@ fp_refresh_compose_profiles() {
         FP_MCP_ENABLED=true
         profiles="${profiles:+${profiles},}mcp"
     fi
+    # The database ("postgres") is switched on by hand in .env and has no
+    # flag; a reinstall rewrites .env, so keep the profile when the old .env
+    # had it. Dropping it would leave the database stopped.
+    if [ -n "${FP_HOME:-}" ] && fp_env_has_profile "${FP_HOME}/.env" postgres; then
+        profiles="${profiles:+${profiles},}postgres"
+    fi
     COMPOSE_PROFILES="$profiles"
     export COMPOSE_PROFILES FP_MCP_ENABLED
 }

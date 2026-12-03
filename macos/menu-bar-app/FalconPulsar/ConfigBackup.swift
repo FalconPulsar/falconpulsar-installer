@@ -907,6 +907,10 @@ enum ConfigBackup {
         "FP_HOME",
         "FP_DATA_DIR", "FP_GATEWAY_DATA_DIR", "FP_ENGINE_DATA_DIR", "FP_COPILOT_DATA_DIR",
         "FP_GATEWAY_CONFIG", "FP_UID", "FP_GID",
+        // The database's passwords live in the database's own data, which a
+        // configuration restore does not touch: the target's must be kept.
+        "FP_PG_ADMIN_PASSWORD", "FP_PG_GATEWAY_PASSWORD",
+        "FP_PG_ENGINE_PASSWORD", "FP_PG_COPILOT_PASSWORD",
     ]
 
     /// Portable secrets the backup's .env normally carries (its value wins),

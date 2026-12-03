@@ -626,3 +626,56 @@ fp_migrate_mcp_setting() {
         log_info "removed mcp from COMPOSE_PROFILES in .env (FP_MCP_ENABLED=false, COMPOSE_PROFILES=${list})"
     fi
 }
+
+# fp_random_secret
+# Prints 32 random bytes as hex. Returns 1 when neither openssl nor
+# /dev/urandom can supply them.
+fp_random_secret() {
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 32
+    elif [ -r /dev/urandom ]; then
+        head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
+    else
+        return 1
+    fi
+}
+
+# The database's four logins (compose profile "postgres"): the administrator
+# and one per service. PostgreSQL reads each password on its FIRST start
+# only and then keeps it in its data, so a value once written to .env must
+# never be replaced: a new one would no longer open the database.
+FP_PG_PASSWORD_VARS="FP_PG_ADMIN_PASSWORD FP_PG_GATEWAY_PASSWORD FP_PG_ENGINE_PASSWORD FP_PG_COPILOT_PASSWORD"
+
+# fp_resolve_pg_passwords <env-file>
+# Sets each variable in FP_PG_PASSWORD_VARS: a value already in the
+# environment wins, then the one in <env-file>, else a new random one.
+# For the installers, which then write .env from these variables.
+fp_resolve_pg_passwords() {
+    local env_file="$1" var val
+    for var in $FP_PG_PASSWORD_VARS; do
+        val="${!var:-}"
+        if [ -z "$val" ] && [ -f "$env_file" ]; then
+            val="$(sed -n "s/^${var}=//p" "$env_file" | head -n1)"
+        fi
+        if [ -z "$val" ]; then
+            val="$(fp_random_secret)" \
+                || die "cannot generate ${var}: neither openssl nor /dev/urandom available"
+            log_info "generated ${var} (32 random bytes, hex)"
+        fi
+        printf -v "$var" '%s' "$val"
+    done
+}
+
+# fp_ensure_pg_passwords <env-file>
+# Appends to an existing .env each database password it lacks, and leaves
+# the ones it has alone. For the in-place upgrade, which edits .env.
+fp_ensure_pg_passwords() {
+    local env_file="$1" var val
+    [ -f "$env_file" ] || return 0
+    for var in $FP_PG_PASSWORD_VARS; do
+        grep -q "^${var}=." "$env_file" && continue
+        val="$(fp_random_secret)" || { log_warn "could not generate ${var}"; continue; }
+        printf '%s=%s\n' "$var" "$val" >> "$env_file"
+        log_info "generated ${var} (32 random bytes, hex)"
+    done
+}

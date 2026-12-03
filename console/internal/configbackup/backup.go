@@ -1573,6 +1573,14 @@ var machineSpecificEnvKeys = []string{
 	"FP_GATEWAY_CONFIG",
 	"FP_UID",
 	"FP_GID",
+	// The database's passwords. PostgreSQL reads them on its first start
+	// only and keeps them in its own data, which a configuration restore
+	// does not touch. So the target's database still expects the target's
+	// passwords: carrying the backup's would lock every service out of it.
+	"FP_PG_ADMIN_PASSWORD",
+	"FP_PG_GATEWAY_PASSWORD",
+	"FP_PG_ENGINE_PASSWORD",
+	"FP_PG_COPILOT_PASSWORD",
 }
 
 // keepIfMissingEnvKeys are portable secrets the backup's .env normally carries

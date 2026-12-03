@@ -459,6 +459,22 @@ namespace FalconPulsar.Tray
             string.Equals(EnvValue("FP_COPILOT_ENABLED")?.Trim(), "true",
                 StringComparison.OrdinalIgnoreCase);
 
+        // The database (compose profile "postgres"), off by default. It has
+        // no flag: "postgres" in COMPOSE_PROFILES is the switch.
+        private bool PostgresEnabled
+        {
+            get
+            {
+                var raw = (EnvValue("COMPOSE_PROFILES") ?? "").Trim('"', '\'');
+                foreach (var part in raw.Split(','))
+                {
+                    if (string.Equals(part.Trim(), "postgres", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                return false;
+            }
+        }
+
         // Outside assistant service (compose profile "mcp"), on by default.
         // "mcp" in COMPOSE_PROFILES is the switch compose reads; the installer
         // keeps it in step with FP_MCP_ENABLED, and FP_MCP_ENABLED=false wins
@@ -1764,6 +1780,7 @@ namespace FalconPulsar.Tray
                 if (EngineEnabled) args += " --profile engine";
                 if (CopilotEnabled) args += " --profile copilot";
                 if (McpEnabled) args += " --profile mcp";
+                if (PostgresEnabled) args += " --profile postgres";
                 return args;
             }
         }
