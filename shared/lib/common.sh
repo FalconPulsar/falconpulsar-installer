@@ -641,9 +641,9 @@ fp_random_secret() {
 }
 
 # The database's four logins (compose profile "postgres"): the administrator
-# and one per service. PostgreSQL reads each password on its FIRST start
-# only and then keeps it in its data, so a value once written to .env must
-# never be replaced: a new one would no longer open the database.
+# and one per service. The database applies them from .env on every start,
+# and each service reads its own from the same .env. A value once written
+# is kept: replacing it would leave the two disagreeing until both restart.
 FP_PG_PASSWORD_VARS="FP_PG_ADMIN_PASSWORD FP_PG_GATEWAY_PASSWORD FP_PG_ENGINE_PASSWORD FP_PG_COPILOT_PASSWORD"
 
 # fp_resolve_pg_passwords <env-file>

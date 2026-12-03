@@ -111,6 +111,14 @@ type Env struct {
 	// DockerOutput runs `docker exec <container> <argv…>` and returns its
 	// standard output; nil = real docker.
 	DockerOutput func(ctx context.Context, container string, argv []string) (string, error)
+	// PostgresEnabled says the database is switched on here ("postgres" in
+	// COMPOSE_PROFILES). A backup then refuses to run without it.
+	PostgresEnabled bool
+	// DockerStream runs `docker exec [-i] <container> <argv…>` with stdin
+	// fed from the reader (nil = none) and standard output written to the
+	// writer; nil = real docker. For the database's dump, which is too
+	// large to hold in memory.
+	DockerStream func(ctx context.Context, container string, argv []string, stdin io.Reader, stdout io.Writer) error
 	// ContainerRunning reports whether the named container is up; nil = real docker.
 	ContainerRunning func(ctx context.Context, container string) bool
 	// StopCore stops Core's container for a cold copy, giving it time to
@@ -284,6 +292,8 @@ func LoadEnv(home string) Env {
 		CoreURL:    "http://localhost:" + restPort,
 		BackupKey:  vals[BackupKeyEnv],
 		Owner:      owner,
+
+		PostgresEnabled: profileListHas(vals["COMPOSE_PROFILES"], "postgres"),
 	}
 }
 
@@ -400,6 +410,16 @@ func Backup(ctx context.Context, e Env, outPath string, opts BackupOptions) (man
 		}
 		man.Services = append(man.Services, t.name)
 		man.Semantics[t.name] = sem
+	}
+	// The database (compose profile "postgres"): a dump, not files.
+	if err := ctx.Err(); err != nil {
+		return man, fmt.Errorf("interrupted: %w", err)
+	}
+	if captured, err := backupPostgres(ctx, e, tw, filepath.Dir(outPath)); err != nil {
+		return man, fmt.Errorf("%s: %w", postgresService, err)
+	} else if captured {
+		man.Services = append(man.Services, postgresService)
+		man.Semantics[postgresService] = postgresSemantics
 	}
 	switch {
 	case core.Captured():

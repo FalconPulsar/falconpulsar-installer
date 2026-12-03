@@ -224,8 +224,8 @@ else
 
     # The database's volume (compose profile "postgres"). The compose down
     # above names only the "ai" profile, so its --volumes does not reach it.
-    # A volume left behind would be found by the next install, whose new
-    # passwords would not open it.
+    # A purge removes all data, and a volume left behind would be found
+    # and used by the next install.
     if [ "`$PURGE" = "1" ]; then
         if docker volume rm falconpulsar-postgres-data >/dev/null 2>&1; then
             echo '[info] removed the database volume falconpulsar-postgres-data'

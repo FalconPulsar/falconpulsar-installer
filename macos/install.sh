@@ -639,8 +639,8 @@ fi
 
 # The database's passwords (compose profile "postgres"). Resolved on every
 # install, even with the profile off, so turning the database on later is
-# only a COMPOSE_PROFILES change. An existing value is always kept: the
-# database reads them on its first start only.
+# only a COMPOSE_PROFILES change. An existing value is always kept, so the
+# database and the services that use it never disagree between restarts.
 fp_resolve_pg_passwords "${FP_HOME}/.env"
 
 if [ -z "${FP_CONFIRM_SECRET:-}" ]; then
@@ -738,8 +738,8 @@ FP_MCP_ENABLED=${FP_MCP_ENABLED}
 # Shared secret between the outside assistant service and ai-gateway.
 FP_MCP_TOKEN=${FP_MCP_TOKEN}
 # The database (profile "postgres", off by default): the administrator's
-# password and one per service. Read by the database on its FIRST start only.
-# Do not change them afterwards: the new value would not open the database.
+# password and one per service. The database applies them on every start:
+# to change one, change it here and restart the whole stack (fp restart).
 FP_PG_ADMIN_PASSWORD=${FP_PG_ADMIN_PASSWORD}
 FP_PG_GATEWAY_PASSWORD=${FP_PG_GATEWAY_PASSWORD}
 FP_PG_ENGINE_PASSWORD=${FP_PG_ENGINE_PASSWORD}

@@ -602,11 +602,21 @@ func cmdRestore() *cobra.Command {
 			if len(only) > 0 {
 				services = only
 			}
-			restoringCore := false
+			restoringCore, restoringDB := false, false
 			for _, s := range services {
 				if s == "core" {
 					restoringCore = true
 				}
+				if s == "postgres" {
+					restoringDB = true
+				}
+			}
+			// Refused before anything is stopped: the database's part of the
+			// archive has nowhere to go on a stack that does not run one.
+			if restoringDB && !env.PostgresEnabled {
+				return fmt.Errorf("this backup holds the database, but the database is not switched on here: " +
+					"add postgres to COMPOSE_PROFILES in .env and run fp update --apply, " +
+					"or leave it out with --only (for example --only core,gateway,engine,copilot,config)")
 			}
 			olderCore := restoringCore && man.CoreFromOlderBackup()
 			leaseCore := restoringCore && man.Core != nil && man.Core.Mode == databackup.CoreLease
@@ -649,6 +659,25 @@ func cmdRestore() *cobra.Command {
 			})
 			if err != nil {
 				return fmt.Errorf("restore: %w (already-replaced items are set aside as *.pre-restore-*)", err)
+			}
+			// The database is restored through its own server: only it is
+			// started, the services that use it stay stopped. After the files,
+			// so it starts with the restored .env.
+			if restoringDB {
+				fmt.Println("Restoring the database …")
+				if err := actions.Compose(ctx, os.Stdout, os.Stderr, "up", "-d", "--no-deps", "postgres"); err != nil {
+					return fmt.Errorf("starting the database for the restore: %w (already-replaced items are set aside as *.pre-restore-*)", err)
+				}
+				if !databackup.WaitPostgresHealthy(ctx, 5*time.Minute) {
+					return fmt.Errorf("the database did not become healthy, so it was not restored; check: docker logs falconpulsar-postgres (already-replaced items are set aside as *.pre-restore-*)")
+				}
+				aside, err := databackup.RestorePostgres(ctx, env, args[0])
+				if err != nil {
+					return fmt.Errorf("restore of the database: %w (already-replaced items are set aside as *.pre-restore-*)", err)
+				}
+				if aside != "" {
+					asides = append(asides, aside)
+				}
 			}
 			asideNote := "Set aside (delete when satisfied):"
 			if olderCore {
@@ -708,7 +737,7 @@ func cmdRestore() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().StringSliceVar(&only, "only", nil, "restore only these services (gateway, engine, copilot, core, config)")
+	c.Flags().StringSliceVar(&only, "only", nil, "restore only these services (gateway, engine, copilot, postgres, core, config)")
 	c.Flags().BoolVar(&yes, "yes", false, "skip the confirmation prompt")
 	return c
 }
