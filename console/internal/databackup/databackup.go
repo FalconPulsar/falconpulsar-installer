@@ -7,7 +7,7 @@
 //
 //	manifest.json                    what, when, from which versions
 //	config/{compose.yml,.env,gateway.yaml}
-//	gateway/*.db                     the AI Gateway's seven SQLite stores
+//	gateway/*.db                     the AI Gateway's SQLite stores (see targets)
 //	engine/db/fp-agentics.db         the Engine's one database
 //	engine/{agentspecs,workorders,outbox,replay,models}/… and engine/fleet-vitals.jsonl
 //	copilot/command-center.db
@@ -144,6 +144,10 @@ func targets(e Env) []target {
 			dbs: []string{
 				"conversations.db", "ssr.db", "user_memory.db", "ai_config.db",
 				"confirm_ids.db", "watches.db", "knowledge.db", "proposals.db",
+				// The keys given to outside assistants and the record of their
+				// calls (gateway outside_store.py). Without it a restore loses
+				// every key an administrator handed out.
+				"outside.db",
 			},
 			runner: func(cd, s, d string) []string { return pyVacuum("/app/data", s, d) },
 		},
