@@ -111,8 +111,9 @@ type Env struct {
 	// DockerOutput runs `docker exec <container> <argv…>` and returns its
 	// standard output; nil = real docker.
 	DockerOutput func(ctx context.Context, container string, argv []string) (string, error)
-	// PostgresEnabled says the database is switched on here ("postgres" in
-	// COMPOSE_PROFILES). A backup then refuses to run without it.
+	// PostgresEnabled says this stack runs the database. Every stack does
+	// (it is a standard service), so a backup refuses to run while the
+	// database is stopped; tests set it false to stand for a stack without.
 	PostgresEnabled bool
 	// DockerStream runs `docker exec [-i] <container> <argv…>` with stdin
 	// fed from the reader (nil = none) and standard output written to the
@@ -293,7 +294,7 @@ func LoadEnv(home string) Env {
 		BackupKey:  vals[BackupKeyEnv],
 		Owner:      owner,
 
-		PostgresEnabled: profileListHas(vals["COMPOSE_PROFILES"], "postgres"),
+		PostgresEnabled: true,
 	}
 }
 

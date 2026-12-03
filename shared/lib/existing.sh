@@ -641,9 +641,9 @@ fp_try_upgrade_fastpath() {
         # FP_MCP_ENABLED=false). The profile list built below then starts or
         # leaves out the container to match.
         fp_migrate_mcp_setting "${home}/.env"
-        # The database's passwords: minted when absent, even while the
-        # "postgres" profile is off, so turning it on later is only a
-        # COMPOSE_PROFILES change. Never replaced (see common.sh).
+        # The database's passwords: minted when absent, so an install made
+        # before the database was a standard service has them before the
+        # stack is brought up. Never replaced (see common.sh).
         fp_ensure_pg_passwords "${home}/.env"
         if ! grep -q '^FP_CONFIRM_SECRET=.' "${home}/.env"; then
             local confirm_secret
@@ -793,11 +793,7 @@ fp_try_upgrade_fastpath() {
     # The outside assistant service is on when "mcp" is in the .env's
     # COMPOSE_PROFILES, which the migration above keeps in step with
     # FP_MCP_ENABLED. Same reason as copilot above.
-    # The database has no flag: it is on when "postgres" is in the .env's
-    # COMPOSE_PROFILES.
-    if fp_env_has_profile "${home}/.env" postgres; then
-        _fp_profiles="${_fp_profiles} --profile postgres"
-    fi
+    # The database has no profile: it is a standard service.
     if fp_env_has_profile "${home}/.env" mcp; then
         _fp_profiles="${_fp_profiles} --profile mcp"
     elif cd "$home" 2>/dev/null; then

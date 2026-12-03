@@ -113,10 +113,13 @@ func MCPEnabled() bool {
 	return profileListHas(env["COMPOSE_PROFILES"], "mcp")
 }
 
-// PostgresEnabled reports whether the database (compose profile "postgres")
-// is switched on. It has no flag: the profile list is the switch.
+// PostgresEnabled reports whether the database is part of this install's
+// stack. It always is: the AI Engine, which every install runs, keeps its
+// record there, and the service has no compose profile. Kept as a function
+// because callers read better asking it, and so that the one answer lives in
+// one place.
 func PostgresEnabled() bool {
-	return profileListHas(parseEnvFile()["COMPOSE_PROFILES"], "postgres")
+	return true
 }
 
 // mcpSwitchedOff reports whether a FP_MCP_ENABLED value turns the outside

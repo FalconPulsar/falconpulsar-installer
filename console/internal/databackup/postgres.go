@@ -3,7 +3,7 @@
 
 package databackup
 
-// The stack's SQL and vector database (compose profile "postgres").
+// The stack's SQL and vector database, a standard service.
 //
 // Its data is in a Docker volume, not a host directory, so it is not copied
 // as files. A backup asks the running database for a dump (pg_dump, custom
@@ -37,12 +37,12 @@ const (
 	postgresSemantics = "point-in-time (pg_dump, one snapshot)"
 )
 
-// ErrPostgresNotRunning: the database is switched on but its container is
-// not running, so there is nothing to ask for a dump. The backup is refused
-// rather than written without the database.
+// ErrPostgresNotRunning: the database's container is not running, so there
+// is nothing to ask for a dump. The backup is refused rather than written
+// without the database.
 var ErrPostgresNotRunning = errors.New(
-	"the database is switched on (\"postgres\" in COMPOSE_PROFILES) but " + postgresContainer +
-		" is not running, so it cannot be backed up; start the stack (fp start) and run the backup again")
+	postgresContainer + " is not running, so the database cannot be backed up; " +
+		"start the stack (fp start) and run the backup again")
 
 // ErrNoPostgresInArchive: the archive holds no database dump.
 var ErrNoPostgresInArchive = errors.New("this archive holds no database dump")

@@ -118,18 +118,18 @@ func TestEnsureMCPDefaultMintsMissingToken(t *testing.T) {
 	}
 }
 
-// The database has no flag: "postgres" in COMPOSE_PROFILES is the switch for
-// every compose call and for the update check.
-func TestPostgresProfileFollowsComposeProfiles(t *testing.T) {
+// The database is a standard service: whatever .env says, it is in every
+// compose call and in the update check.
+func TestPostgresIsAlwaysPartOfTheStack(t *testing.T) {
 	for _, test := range []struct {
 		name, env string
 		want      bool
 	}{
-		{"absent", "COMPOSE_PROFILES=copilot,mcp\n", false},
-		{"no profiles line", "FP_PG_ADMIN_PASSWORD=x\n", false},
-		{"present", "COMPOSE_PROFILES=copilot,mcp,postgres\n", true},
-		{"spaced and quoted", "COMPOSE_PROFILES=\"copilot, postgres\"\n", true},
-		{"not a prefix match", "COMPOSE_PROFILES=postgresql\n", false},
+		{"no profiles", "COMPOSE_PROFILES=\n", true},
+		{"no profiles line", "FP_PG_ADMIN_PASSWORD=x\n", true},
+		{"an old .env naming the profile", "COMPOSE_PROFILES=mcp,postgres\n", true},
+		{"Command Center on", "FP_COPILOT_ENABLED=true\nCOMPOSE_PROFILES=copilot,mcp\n", true},
+		{"Command Center off", "FP_COPILOT_ENABLED=false\nCOMPOSE_PROFILES=mcp\n", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stackWithEnv(t, test.env)

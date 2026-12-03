@@ -427,6 +427,8 @@ manifest.json                  format_version + fp_version + host + timestamp
 files/compose.yml              docker compose for the stack
 files/.env                     env vars (may contain secrets — encrypted)
 files/gateway.yaml             AI Gateway config seed
+files/postgres-schemas.dump    the records the AI Engine and Command Center
+                               keep in the database (see below)
 api/roles.json                 GET /api/v1/roles
 api/users.json                 GET /api/v1/users
 api/asset-types.json           GET /api/v1/asset-types          (new in v2)
@@ -458,6 +460,38 @@ Conflicts (HTTP 409) are counted as **skipped** — they're treated as
 "already present, no action needed", not as errors. Other HTTP failures
 are counted as **errors** and the first 5 messages per section are
 surfaced in the result UI.
+
+### The records in the database
+
+The AI Engine and Command Center keep their records in the stack's
+database (`falconpulsar-postgres`), each in a schema of its own name. The
+backup carries one `pg_dump` (custom format, one snapshot) of those schemas,
+**whole**: agents and their versions, but also runs, audit and
+conversations. Whole schemas, not a list of "configuration tables", because
+such a list would have to be kept right in three implementations and a table
+missed is data lost without a word. `manifest.database_schemas` names the
+schemas in the dump; a schema with no table is not dumped.
+
+- **Export** with the database stopped writes the archive and reports it
+  INCOMPLETE.
+- **Import** decides what it will do to the database before it changes
+  anything: a backup with a dump, on a stack whose database is not running,
+  is refused. The schema names come from the archive and are checked against
+  the fixed list (`gateway`, `engine`, `copilot`).
+- The owning containers are stopped for the load and started afterwards.
+- Nothing is dropped. Each schema in place is renamed
+  `<schema>_pre_restore_<UTC time>` and an empty one takes its name; the
+  dump is loaded with `pg_restore --exit-on-error --single-transaction
+  --schema=…`. If the load fails the new schema is dropped and the old one
+  gets its name back. The result names what was set aside; removing it is
+  the operator's step.
+- **A backup from before the move** carries the record as a SQLite file
+  (`files/db_fp-agentics.db`, `files/command-center.db`) and no dump. The
+  file is restored as before, and the service's schema is set aside, so the
+  service finds an empty record and copies the file in on its next start.
+  `fp restore` does the same for a data backup with no database dump in it.
+
+The catalog cache (`catalog-cache.db`) is not carried: it is rebuilt.
 
 ### Phase B — server-side `/api/v1/admin/backup` (planned)
 
@@ -643,6 +677,49 @@ standard; only `copilot` is gated behind a compose profile:
 - All services are `restart: unless-stopped`
 - Volumes: `${FP_DATA_DIR}:/data` bind-mount for `core` (database)
 
+### What an image needs from the stack
+
+`fp update --apply` runs the installer that is already on the site, with the
+`compose.yml` that installer carries. A new image that needs something that
+file does not give it (a database, say) would be pulled, started, and fail.
+
+So an image says what it needs, and `fp update` checks before it pulls:
+
+- The image carries the label `com.falconpulsar.requires`: a comma-separated
+  list of names, for example `postgres`.
+- The installer lists what its `compose.yml` provides, in `stackProvides`
+  (`console/internal/actions/requires.go`). A name goes into that list in the
+  same change that adds the wiring to `shared/compose.yml`; a test compares the
+  two.
+- `fp update --apply` reads the label off the published image of every
+  component of the stack. If one names something this installer does not
+  provide, it changes nothing, names the component, and tells the operator to
+  update the installer first. `fp update` (the check) shows the same on the
+  component's row, and `--json` carries `needs_installer` and
+  `installer_too_old`.
+- An image that cannot be read (offline, no access) stops nothing: the pull
+  that follows fails on the same cause.
+
+| Name | What the installer provides |
+|---|---|
+| `postgres` | The database service on every install, a login and a schema for the service, and `FP_PG_<SERVICE>_PASSWORD` and `FP_PG_HOST` in the service's environment. Wired for Command Center and the AI Engine |
+
+**Release order.** The check exists from the installer release that first
+carries it. An older installer has no check and will pull whatever `:latest`
+is. So the first image that carries a requirement must not be published until
+the sites that run that component have an installer with the check; after
+that, the order is enforced by the check and not by care. The same rule for
+every later requirement: the installer that provides it is released first.
+
+The AI Engine runs on every site, so for its first image with
+`requires=postgres` "the sites that run that component" is every site: an
+older installer would pull it, start it with no database password in its
+environment, and the Engine would refuse to start.
+
+The check lives in `fp`. An upgrade started from a downloaded installer
+(`install.sh`, the Windows wizard, the macOS package) does not run it: that
+installer brings its own `compose.yml`.
+
 ## Environment variables reference
 
 Every `FP_*` variable the installer reads or writes. User-facing variables are
@@ -686,7 +763,7 @@ bold.
 | `FP_COPILOT_PORT` | `8090` | `prompts.sh`, `compose.yml` | Command Center host port |
 | `FP_COPILOT_IMAGE_TAG` | `${FP_VERSION:-latest}` | `.env`, `compose.yml` | Command Center image tag. The published image is always CLEAN (empty workspace) — data mode is baked at build time (`VITE_CC_DATA_MODE`) and no demo image is published, so point this at your own build if you need the demo story. |
 | `FP_MCP_ENABLED` | `true` | `prompts.sh`, `common.sh`, `.env` | Outside assistant service (`mcp` profile). On for every site: new installs run it, and an upgrade switches it on for a site whose `.env` does not have this key yet. No outside assistant can connect until an administrator makes it a key in the Web UI. Set `false` and upgrade (`fp update --apply`) to turn it off; the upgrade removes `mcp` from `COMPOSE_PROFILES` and later upgrades leave it off |
-| `COMPOSE_PROFILES` | `copilot,mcp` | `prompts.sh`, `common.sh`, `.env` | Gated services: `copilot` (Command Center) and `mcp` (outside assistant service); also `postgres` (the database), which has no flag and is switched on by adding it here by hand, and which a reinstall or upgrade then keeps; Core/UI/AI Gateway/AI Engine are standard. This — not `FP_COPILOT_ENABLED` or `FP_MCP_ENABLED` alone — is what compose reads to start them; the installer writes it from those two flags. |
+| `COMPOSE_PROFILES` | `copilot,mcp` | `prompts.sh`, `common.sh`, `.env` | Gated services: `copilot` (Command Center) and `mcp` (outside assistant service). Core/UI/AI Gateway/AI Engine and the database are standard and have no profile (an `.env` from an earlier installer may still name `postgres` here; it is harmless and is not carried forward). This — not `FP_COPILOT_ENABLED` or `FP_MCP_ENABLED` alone — is what compose reads to start them; the installer writes it from those two flags. |
 | `FP_PG_ADMIN_PASSWORD`, `FP_PG_GATEWAY_PASSWORD`, `FP_PG_ENGINE_PASSWORD`, `FP_PG_COPILOT_PASSWORD` | generated | `common.sh` (`fp_resolve_pg_passwords`, `fp_ensure_pg_passwords`), `.env` | The database's logins (profile `postgres`): the administrator and one per service. Generated on every install and upgrade even while the profile is off, and never replaced. The database applies them from `.env` on every start. A configuration restore keeps the target's. |
 | `FP_POSTGRES_IMAGE_TAG` | `latest` | `compose.yml`, `fp update` | Tag of the `postgres` image. It does not follow `FP_VERSION`: the database has its own versions. |
 | `FP_POSTGRES_MEM_LIMIT` | `1g` | `compose.yml` | Memory limit of the database container. |

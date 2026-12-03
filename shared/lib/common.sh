@@ -640,7 +640,7 @@ fp_random_secret() {
     fi
 }
 
-# The database's four logins (compose profile "postgres"): the administrator
+# The database's four logins: the administrator
 # and one per service. The database applies them from .env on every start,
 # and each service reads its own from the same .env. A value once written
 # is kept: replacing it would leave the two disagreeing until both restart.

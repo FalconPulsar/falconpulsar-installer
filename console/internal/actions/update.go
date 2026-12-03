@@ -73,6 +73,10 @@ type ComponentUpdateStatus struct {
 	ErrorKind string `json:"error_kind,omitempty"`
 	// Human-readable error message (raw) for diagnostics. Empty on success.
 	Error string `json:"error,omitempty"`
+	// What the remote image needs that this installer does not set up
+	// (requires.go). Non-empty means `fp update --apply` will refuse until
+	// the installer is updated.
+	NeedsInstaller []string `json:"needs_installer,omitempty"`
 }
 
 // HostComponentStatus is one row in the "host components" section of the
@@ -110,6 +114,8 @@ type UpdateCheckResult struct {
 	Components []ComponentUpdateStatus `json:"components"`
 	// True iff any component has an update available.
 	Any bool `json:"any_update_available"`
+	// True iff any component's remote image needs a newer installer.
+	InstallerTooOld bool `json:"installer_too_old"`
 	// True iff any component had a registry probe failure (any non-empty
 	// ErrorKind). The caller can use this to surface a connectivity
 	// modal in the tray instead of "no updates."
@@ -164,7 +170,7 @@ func componentsForCheck() []componentSpec {
 		specs = append(specs,
 			componentSpec{displayName: "Outside assistant service", containerName: "falconpulsar-mcp", imageBaseName: "mcp"})
 	}
-	// The database: only when its "postgres" profile is on.
+	// The database: when Command Center or its own profile is on.
 	if PostgresEnabled() {
 		specs = append(specs,
 			componentSpec{displayName: "Database", containerName: "falconpulsar-postgres", imageBaseName: "postgres"})
@@ -259,6 +265,15 @@ func CheckUpdates(ctx context.Context, fpVersion string) UpdateCheckResult {
 			if row.LocalDigest != "" && row.LocalDigest != row.RemoteDigest {
 				row.UpdateAvailable = true
 				out.Any = true
+			}
+			// Only an image that differs from the running one can bring a
+			// new requirement, so the second registry call is spent there.
+			// A stopped stack is covered by the same check in ApplyUpdates.
+			if row.UpdateAvailable {
+				if missing := missingRequirements(remoteRequirements(ctx, ref)); len(missing) > 0 {
+					row.NeedsInstaller = missing
+					out.InstallerTooOld = true
+				}
 			}
 		}
 		out.Components = append(out.Components, row)
@@ -566,6 +581,14 @@ func envFromDotEnv(key string) string {
 // stdout/stderr are streamed to the caller so the tray app can surface
 // progress in real time.
 func ApplyUpdates(ctx context.Context, stdout, stderr io.Writer) error {
+	// Before either path pulls anything: a published image that needs
+	// something this installer's compose file does not give it would start
+	// and fail. Refuse the whole update and say what to do (requires.go).
+	if unmet := CheckImageRequirements(ctx); len(unmet) > 0 {
+		fmt.Fprint(stderr, UnmetRequirementsMessage(unmet))
+		return fmt.Errorf("the installer on this machine is too old for the published images")
+	}
+
 	// Path 1: bundled installer. The full installer ships beside fp in
 	// `${FP_HOME}/installer/linux/install.sh` (or macos/, picked at
 	// install time). The native install.sh handles upgrade fast-path

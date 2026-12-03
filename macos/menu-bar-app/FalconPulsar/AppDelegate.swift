@@ -732,16 +732,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .trimmingCharacters(in: .whitespaces).lowercased() == "true"
     }
 
-    /// The database (compose profile "postgres"), off by default. It has no
-    /// flag: "postgres" in COMPOSE_PROFILES is the switch.
-    private var postgresEnabled: Bool {
-        let raw = (envValue("COMPOSE_PROFILES") ?? "")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-        for part in raw.components(separatedBy: ",") {
-            if part.trimmingCharacters(in: .whitespaces).lowercased() == "postgres" { return true }
-        }
-        return false
-    }
+    /// The database. A standard service on every install: the AI Engine
+    /// keeps its record there.
+    private var postgresEnabled: Bool { true }
 
     /// Outside assistant service (compose profile "mcp"), on by default.
     /// "mcp" in COMPOSE_PROFILES is the switch compose reads; the installer
@@ -1574,6 +1567,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 ok.messageText = "Import complete"
                 ok.informativeText = "Restart the stack (Restart Stack) for all changes to take effect."
+            }
+            // What the import renamed out of the way in the database. It is
+            // never dropped here: the operator removes it when satisfied.
+            let aside = ConfigBackup.lastImportSetAside
+            if !aside.isEmpty {
+                ok.informativeText += "\n\nSet aside, not deleted (remove when satisfied):\n" + aside.joined(separator: "\n")
             }
             ok.addButton(withTitle: "OK")
             ok.runModal()
