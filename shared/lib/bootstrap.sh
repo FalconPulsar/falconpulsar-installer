@@ -626,6 +626,14 @@ fp_wipe_gateway_seed_defaults() {
         return 0
     fi
 
+    # A gateway that keeps its record in the stack's database has no
+    # ai_config.db, and it is also a gateway that no longer seeds providers
+    # or models: there is nothing to remove, and no file to remove it from.
+    if ! docker exec "$container" test -f /app/data/ai_config.db >/dev/null 2>&1; then
+        log_info "AI Gateway keeps its settings in the database: no seeded providers to remove"
+        return 0
+    fi
+
     # Step 2: DELETE the self-seeded catalog.
     log_info "removing AI Gateway's self-seeded providers and models"
     if ! docker exec "$container" \

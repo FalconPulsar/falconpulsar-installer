@@ -4,6 +4,7 @@
 package configbackup
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"io"
@@ -187,6 +188,41 @@ func TestImportOfAnOlderBackupSetsTheSchemaAside(t *testing.T) {
 	}
 	if len(sum.SetAside) != 1 || !strings.Contains(sum.SetAside[0], "engine_pre_restore_y") {
 		t.Errorf("SetAside = %v", sum.SetAside)
+	}
+}
+
+// The Gateway kept its configuration in four files. Any one of them in an
+// older backup sets its schema aside, once, however many are there.
+func TestImportOfAnOlderBackupSetsTheGatewaySchemaAsideOnce(t *testing.T) {
+	for _, files := range [][]string{
+		{"ai_config.db", "ssr.db", "knowledge.db", "watches.db"},
+		{"watches.db"},
+	} {
+		db := &fakeDB{running: true, asideName: "gateway_pre_restore_z"}
+		db.install(t)
+		entries := map[string]string{}
+		for _, f := range files {
+			entries["files/"+f] = "a Gateway store in SQLite"
+		}
+		if _, err := importFixture(t, entries); err != nil {
+			t.Fatal(err)
+		}
+		want := "stop falconpulsar-ai-gateway|aside gateway|start falconpulsar-ai-gateway"
+		if got := strings.Join(db.calls, "|"); got != want {
+			t.Errorf("%v: calls = %s\nwant    %s", files, got, want)
+		}
+	}
+}
+
+// Conversations and what the Gateway remembers about each person are history.
+// No configuration backup may name their schema, so none can replace it.
+func TestTheGatewaysHistoryIsNotAConfigurationSchema(t *testing.T) {
+	if _, ok := databackup.KnownServiceSchema("gateway_history"); ok {
+		t.Fatal("gateway_history is listed as a configuration schema")
+	}
+	_, _, err := databaseWork(map[string]*zip.File{})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

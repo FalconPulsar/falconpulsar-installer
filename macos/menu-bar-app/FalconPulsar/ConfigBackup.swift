@@ -586,17 +586,20 @@ enum ConfigBackup {
     struct ServiceSchema {
         let schema: String        // also the login that owns it
         let container: String
-        /// The SQLite file (archive entry) that held this record before it
-        /// moved to the database.
-        let legacyStore: String?
+        /// The SQLite files (archive entries) that held this record before
+        /// it moved to the database.
+        let legacyStores: [String]
     }
 
-    /// The AI Gateway is here for the day it moves its data: a schema with
-    /// no tables is never dumped.
+    /// A schema with no tables is never dumped. The AI Gateway's second
+    /// schema, gateway_history (conversations, what it remembers about each
+    /// person, proposals), is deliberately not here: it is history, and
+    /// restoring a configuration must leave it alone.
     static let serviceSchemas: [ServiceSchema] = [
-        ServiceSchema(schema: "gateway", container: "falconpulsar-ai-gateway", legacyStore: nil),
-        ServiceSchema(schema: "engine", container: "falconpulsar-ai-engine", legacyStore: "files/db_fp-agentics.db"),
-        ServiceSchema(schema: "copilot", container: "falconpulsar-copilot", legacyStore: "files/command-center.db"),
+        ServiceSchema(schema: "gateway", container: "falconpulsar-ai-gateway",
+                      legacyStores: ["files/ai_config.db", "files/ssr.db", "files/knowledge.db", "files/watches.db"]),
+        ServiceSchema(schema: "engine", container: "falconpulsar-ai-engine", legacyStores: ["files/db_fp-agentics.db"]),
+        ServiceSchema(schema: "copilot", container: "falconpulsar-copilot", legacyStores: ["files/command-center.db"]),
     ]
 
     /// What the last import renamed out of the way in the database (never
@@ -737,7 +740,7 @@ enum ConfigBackup {
         }
         var legacy: [String] = []
         for s in serviceSchemas where !restore.contains(s.schema) {
-            if let store = s.legacyStore, fm.fileExists(atPath: "\(workDir)/\(store)") {
+            if s.legacyStores.contains(where: { fm.fileExists(atPath: "\(workDir)/\($0)") }) {
                 legacy.append(s.schema)
             }
         }

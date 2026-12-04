@@ -189,11 +189,14 @@ func databaseWork(entries map[string]*zip.File) (restore, legacy []string, err e
 		return false
 	}
 	for _, s := range databackup.ServiceSchemas {
-		if s.LegacyStore == "" || in(restore, s.Schema) {
+		if in(restore, s.Schema) {
 			continue
 		}
-		if _, ok := entries["files/"+s.LegacyStore]; ok {
-			legacy = append(legacy, s.Schema)
+		for _, store := range s.LegacyStores {
+			if _, ok := entries["files/"+store]; ok {
+				legacy = append(legacy, s.Schema)
+				break
+			}
 		}
 	}
 	return restore, legacy, nil

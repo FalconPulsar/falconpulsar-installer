@@ -463,11 +463,20 @@ surfaced in the result UI.
 
 ### The records in the database
 
-The AI Engine and Command Center keep their records in the stack's
-database (`falconpulsar-postgres`), each in a schema of its own name. The
-backup carries one `pg_dump` (custom format, one snapshot) of those schemas,
-**whole**: agents and their versions, but also runs, audit and
-conversations. Whole schemas, not a list of "configuration tables", because
+The AI Gateway, the AI Engine and Command Center keep their records in the
+stack's database (`falconpulsar-postgres`), each in a schema of its own
+name. The backup carries one `pg_dump` (custom format, one snapshot) of
+those schemas, **whole**: agents and their versions, but also runs, audit
+and conversations.
+
+The AI Gateway is the one exception to "whole": its login owns a second
+schema, `gateway_history` (chat conversations, what it remembers about each
+person, proposals, confirmation ids, the outside assistants' keys and use).
+A configuration backup does not carry it and a restore does not touch it,
+which is what the four SQLite files it used to carry (`ai_config.db`,
+`ssr.db`, `knowledge.db`, `watches.db`) meant: restoring a configuration
+never replaced anyone's conversations. `fp backup` (the whole database)
+carries both. Whole schemas, not a list of "configuration tables", because
 such a list would have to be kept right in three implementations and a table
 missed is data lost without a word. `manifest.database_schemas` names the
 schemas in the dump; a schema with no table is not dumped.
@@ -485,11 +494,24 @@ schemas in the dump; a schema with no table is not dumped.
   --schema=…`. If the load fails the new schema is dropped and the old one
   gets its name back. The result names what was set aside; removing it is
   the operator's step.
-- **A backup from before the move** carries the record as a SQLite file
-  (`files/db_fp-agentics.db`, `files/command-center.db`) and no dump. The
-  file is restored as before, and the service's schema is set aside, so the
-  service finds an empty record and copies the file in on its next start.
-  `fp restore` does the same for a data backup with no database dump in it.
+- **A backup from before the move** carries the record as SQLite files
+  (`files/db_fp-agentics.db`, `files/command-center.db`, and the Gateway's
+  four) and no dump. The files are restored as before, and the service's
+  schema is set aside, so the service finds an empty record and copies the
+  files in on its next start. The Gateway's schema is set aside once,
+  whichever of its four files the backup holds. `fp restore` does the same
+  for a data backup with no database dump in it; for the Gateway it sets
+  aside `gateway`, `gateway_history` or both, by which files came back. It
+  must: the Gateway does not start on a file whose tables already hold rows
+  in the database.
+
+**Updating to the first Gateway that uses the database.** On its first start
+it copies each SQLite file in its data directory into the database and
+renames the file `<name>.migrated-<UTC time>`. That takes minutes on a large
+installation, so the update waits up to 15 minutes for it (and for the
+Engine and Command Center, which do the same) before it calls the update
+failed. `fp update` refuses a Gateway image labelled
+`com.falconpulsar.requires=postgres` on a stack with no database service.
 
 The Engine's catalogue cache (tables `engine.catalog_*`) travels as empty
 tables (`--exclude-table-data`): its rows are read again from the customer's
@@ -749,7 +771,7 @@ bold.
 | `FP_INSTALL_ACTION` | prompted via `fp_prompt_existing_action` | `linux/install.sh`, `40-run-fp-installer.ps1` | `upgrade` / `reinstall` / `fresh` — pre-decided by the Windows wizard or set for non-interactive installs. |
 | `FP_FORCE` | `0` | `linux/uninstall.sh`, `windows/helpers/uninstall.ps1`, `auth.sh` | Skip admin-password authentication (emergency use only — broken Core). |
 | `FP_DATA_DIR` | `$FP_HOME/data` | both installers, `compose.yml` | Database bind-mount source |
-| `FP_GATEWAY_DATA_DIR` | `$FP_HOME/ai-gateway-data` | both installers, `compose.yml` | AI-gateway data bind-mount (knowledge base, conversations). |
+| `FP_GATEWAY_DATA_DIR` | `$FP_HOME/ai-gateway-data` | both installers, `compose.yml` | AI-gateway data bind-mount: the embedding model cache, archives, and the SQLite files of a version from before its record moved to the database (kept as `*.migrated-*`). |
 | `FP_UID` / `FP_GID` | `id -u` / `id -g` | both installers, `compose.yml` | Container user (for bind-mount ownership) |
 | `FP_REST_PORT` | `7433` | `compose.yml` | REST API port |
 | `FP_WS_PORT` | `7434` | `compose.yml` | WebSocket port |

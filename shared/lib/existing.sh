@@ -975,14 +975,22 @@ fp_try_upgrade_fastpath() {
 
     # Check the full enabled stack after credential bootstrap. A failed Core,
     # UI, Engine or Command Center must not be reported as a successful update.
-    local upgraded_services upgraded_container
+    local upgraded_services upgraded_container upgraded_wait
     # shellcheck disable=SC2086
     upgraded_services=$(cd "$home" && docker compose $_fp_profiles config --services) || return 2
     for svc in $upgraded_services; do
         # shellcheck disable=SC2086
         upgraded_container=$(cd "$home" && docker compose $_fp_profiles ps -a -q "$svc") || return 2
         [ -n "$upgraded_container" ] || { log_error "No upgraded container for ${svc}"; return 2; }
-        fp_wait_upgrade_container "$upgraded_container" || return 2
+        # The services that keep their record in the database copy their
+        # earlier SQLite files into it on the first start after the move,
+        # before they answer: minutes on a site with years of history. The
+        # wait still ends at once on healthy, unhealthy or a restart loop.
+        case "$svc" in
+            ai-gateway|ai-engine|copilot) upgraded_wait=450 ;;  # 15 minutes
+            *) upgraded_wait=90 ;;
+        esac
+        fp_wait_upgrade_container "$upgraded_container" "$upgraded_wait" || return 2
     done
 
     # Post-upgrade cleanup: remove each snapshotted previous image ID that

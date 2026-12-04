@@ -569,16 +569,19 @@ namespace FalconPulsar.Tray
         {
             public string Schema;       // also the login that owns it
             public string Container;    // the service's container
-            public string LegacyStore;  // the SQLite file (under files/) that held the record before
+            public string[] LegacyStores;  // the SQLite files (under files/) that held the record before
         }
 
-        // The AI Gateway is here for the day it moves its data: a schema with
-        // no tables is never dumped.
+        // A schema with no tables is never dumped. The AI Gateway's second
+        // schema, gateway_history (conversations, what it remembers about each
+        // person, proposals), is deliberately not here: it is history, and
+        // restoring a configuration must leave it alone.
         private static readonly ServiceSchema[] ServiceSchemas =
         {
-            new ServiceSchema { Schema = "gateway", Container = "falconpulsar-ai-gateway" },
-            new ServiceSchema { Schema = "engine", Container = "falconpulsar-ai-engine", LegacyStore = "db_fp-agentics.db" },
-            new ServiceSchema { Schema = "copilot", Container = "falconpulsar-copilot", LegacyStore = "command-center.db" },
+            new ServiceSchema { Schema = "gateway", Container = "falconpulsar-ai-gateway",
+                LegacyStores = new[] { "ai_config.db", "ssr.db", "knowledge.db", "watches.db" } },
+            new ServiceSchema { Schema = "engine", Container = "falconpulsar-ai-engine", LegacyStores = new[] { "db_fp-agentics.db" } },
+            new ServiceSchema { Schema = "copilot", Container = "falconpulsar-copilot", LegacyStores = new[] { "command-center.db" } },
         };
 
         private static ServiceSchema KnownServiceSchema(string name)
@@ -837,8 +840,13 @@ namespace FalconPulsar.Tray
             }
             foreach (var s in ServiceSchemas)
             {
-                if (s.LegacyStore == null || restore.Contains(s.Schema)) continue;
-                if (File.Exists(Path.Combine(filesDir, s.LegacyStore))) legacy.Add(s.Schema);
+                if (restore.Contains(s.Schema)) continue;
+                foreach (var store in s.LegacyStores)
+                {
+                    if (!File.Exists(Path.Combine(filesDir, store))) continue;
+                    legacy.Add(s.Schema);
+                    break;
+                }
             }
             return (restore, legacy);
         }

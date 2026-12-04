@@ -232,8 +232,19 @@ services:
     depends_on:
       core:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
     environment:
       FALCONPULSAR_URL: http://core:7433
+      # The gateway keeps its record (conversations, user memory, the
+      # semantic registry, knowledge, proposals, AI settings, watches, the
+      # outside assistants' keys) in the stack's database: login and schema
+      # "gateway". Without the password it stops at start and says so. On
+      # the first start it copies each SQLite file an earlier version kept
+      # in /app/data, and keeps the file under a new name
+      # (<name>.migrated-<time>).
+      FP_PG_GATEWAY_PASSWORD: ${FP_PG_GATEWAY_PASSWORD:-}
+      FP_PG_HOST: postgres
       # Bearer service token written to .env by the installer after
       # first-run init. The gateway authenticates as itself using this
       # token instead of the admin username/password. The token has a
@@ -304,10 +315,16 @@ services:
           [[ $$status == *' 200 '* ]]
       interval: 15s
       timeout: 5s
-      start_period: 90s
+      # Long: the first start after the move to the database copies the
+      # SQLite files of the earlier version before it answers (seconds for
+      # most sites, minutes for years of conversations). A start that is
+      # ready sooner is healthy sooner; this only says how long a start may
+      # take before it counts as failed.
+      start_period: 900s
       retries: 5
     networks:
       - falconpulsar
+      - db
       # Answers the outside assistant service; internal network.
       - mcp_back
 

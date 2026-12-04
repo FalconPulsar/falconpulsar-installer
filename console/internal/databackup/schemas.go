@@ -32,18 +32,46 @@ const ConfigSchemasEntry = "postgres-schemas.dump"
 type ServiceSchema struct {
 	Schema    string // also the login that owns it
 	Container string // the service's container
-	// LegacyStore is the SQLite file (as a configuration backup names it,
-	// under files/) that held this record before it moved to the database.
-	LegacyStore string
+	// LegacyStores are the SQLite files (as a configuration backup names
+	// them, under files/) that held this record before it moved to the
+	// database.
+	LegacyStores []string
 }
 
-// ServiceSchemas lists the schemas a configuration backup carries. The AI
-// Gateway is here for the day it moves its data: a schema with no tables
-// is never dumped.
+// ServiceSchemas lists the schemas a configuration backup carries. A schema
+// with no tables is never dumped.
+//
+// The AI Gateway's login owns a second schema, gateway_history
+// (conversations, what it remembers about each person, proposals). It is
+// deliberately not here: that is history, it belongs to the data backup, and
+// restoring a configuration must leave it alone.
 var ServiceSchemas = []ServiceSchema{
-	{Schema: "gateway", Container: "falconpulsar-ai-gateway"},
-	{Schema: "engine", Container: "falconpulsar-ai-engine", LegacyStore: "db_fp-agentics.db"},
-	{Schema: "copilot", Container: "falconpulsar-copilot", LegacyStore: "command-center.db"},
+	{Schema: "gateway", Container: "falconpulsar-ai-gateway",
+		LegacyStores: []string{"ai_config.db", "ssr.db", "knowledge.db", "watches.db"}},
+	{Schema: "engine", Container: "falconpulsar-ai-engine", LegacyStores: []string{"db_fp-agentics.db"}},
+	{Schema: "copilot", Container: "falconpulsar-copilot", LegacyStores: []string{"command-center.db"}},
+}
+
+// GatewayHistorySchema is the AI Gateway's second schema: conversations,
+// what it remembers about each person, proposals. Its login owns it. A
+// configuration backup never carries it and never replaces it; the data
+// backup (the whole database) does.
+const GatewayHistorySchema = "gateway_history"
+
+// gatewayHistoryStores are the SQLite files that held that record before.
+var gatewayHistoryStores = []string{
+	"conversations.db", "user_memory.db", "proposals.db", "confirm_ids.db", "outside.db",
+}
+
+// schemaOwner is the login that owns a schema this package may set aside.
+func schemaOwner(schema string) (string, bool) {
+	if schema == GatewayHistorySchema {
+		return "gateway", true
+	}
+	if _, ok := KnownServiceSchema(schema); ok {
+		return schema, true
+	}
+	return "", false
 }
 
 // KnownServiceSchema reports whether name is one of ServiceSchemas. Names
@@ -129,7 +157,8 @@ func (e Env) asideName(ctx context.Context, schema string) (string, error) {
 // copies the file in on its next start.
 func SetServiceSchemaAside(ctx context.Context, e Env, schema string) (string, error) {
 	e.postgresDefaults()
-	if _, ok := KnownServiceSchema(schema); !ok {
+	owner, ok := schemaOwner(schema)
+	if !ok {
 		return "", fmt.Errorf("%q is not a service schema", schema)
 	}
 	n, err := e.schemaTables(ctx, schema)
@@ -144,7 +173,7 @@ func SetServiceSchemaAside(ctx context.Context, e Env, schema string) (string, e
 		return "", nil
 	}
 	if exists != "1" {
-		_, err := e.psql(ctx, postgresDB, "CREATE SCHEMA "+schema+" AUTHORIZATION "+schema)
+		_, err := e.psql(ctx, postgresDB, "CREATE SCHEMA "+schema+" AUTHORIZATION "+owner)
 		return "", err
 	}
 	aside, err := e.asideName(ctx, schema)
@@ -153,7 +182,7 @@ func SetServiceSchemaAside(ctx context.Context, e Env, schema string) (string, e
 	}
 	// One -c, so one transaction: the name is never without a schema.
 	if _, err := e.psql(ctx, postgresDB,
-		"ALTER SCHEMA "+schema+" RENAME TO "+aside+"; CREATE SCHEMA "+schema+" AUTHORIZATION "+schema); err != nil {
+		"ALTER SCHEMA "+schema+" RENAME TO "+aside+"; CREATE SCHEMA "+schema+" AUTHORIZATION "+owner); err != nil {
 		return "", fmt.Errorf("setting schema %s aside: %w", schema, err)
 	}
 	return aside, nil
@@ -277,6 +306,28 @@ func StartServices(ctx context.Context, names []string) error {
 // while their schema in the database holds rows.
 func LegacyRecordsRestored(e Env, restored map[string]bool) []string {
 	var out []string
+	if restored["gateway"] {
+		// The Gateway refuses to start on a file whose tables already hold
+		// rows in the database, so each of its two schemas makes room for
+		// the files that belong to it.
+		for _, s := range ServiceSchemas {
+			if s.Schema != "gateway" {
+				continue
+			}
+			for _, f := range s.LegacyStores {
+				if fileExists(e.GatewayDir + "/" + f) {
+					out = append(out, "gateway")
+					break
+				}
+			}
+		}
+		for _, f := range gatewayHistoryStores {
+			if fileExists(e.GatewayDir + "/" + f) {
+				out = append(out, GatewayHistorySchema)
+				break
+			}
+		}
+	}
 	if restored["engine"] && fileExists(e.EngineDir+"/db/fp-agentics.db") {
 		out = append(out, "engine")
 	}
