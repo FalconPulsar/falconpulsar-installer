@@ -91,6 +91,74 @@ func Apply(ctx context.Context, o ApplyOptions) error {
 	return w.settle(ctx, p, updateErr)
 }
 
+// Take is the first half of Apply, for the installer's Upgrade in place, which
+// changes the stack itself: it takes a point and leaves it armed. Settle is the
+// second half.
+//
+// The installer runs unattended and on machines whose Core has no backup key
+// yet. When bestEffort is set and the data cannot be backed up, the point is
+// taken without it and the output says so: the upgrade can then be undone for
+// the software, not the data.
+func Take(ctx context.Context, o ApplyOptions, bestEffort bool) error {
+	return realWorld(o.Stdout, o.Stderr).take(ctx, o, bestEffort)
+}
+
+func (w world) take(ctx context.Context, o ApplyOptions, bestEffort bool) error {
+	if j, _ := readGuard(w.home); j != nil {
+		return fmt.Errorf("a rollback to point %s did not finish: run fp rollback to finish it before upgrading", j.Stamp)
+	}
+	mode := ModeFromEnv()
+	if o.NoBackup && mode == "full" {
+		mode = "images"
+	}
+	if mode == "off" {
+		fmt.Fprintln(w.stdout, "FP_UPDATE_ROLLBACK=off: this upgrade keeps no way back.")
+		return nil
+	}
+	_, err := w.capture(ctx, o, mode == "full")
+	if err != nil && mode == "full" && bestEffort {
+		fmt.Fprintf(w.stderr, "⚠ %v\n", err)
+		fmt.Fprintln(w.stderr, "⚠ Taking the rollback point without the data: this upgrade can be undone for the software, not the data.")
+		o.NoBackup = true
+		_, err = w.capture(ctx, o, false)
+	}
+	return err
+}
+
+// Settle is the second half of Apply, for the installer: it finds the armed
+// point Take left and records how the upgrade went. failure is empty when the
+// installer finished; the stack's own health is still checked here.
+func Settle(ctx context.Context, failure string, stdout, stderr io.Writer) error {
+	return realWorld(stdout, stderr).settleArmed(ctx, failure)
+}
+
+func (w world) settleArmed(ctx context.Context, failure string) error {
+	all, err := w.points()
+	if err != nil {
+		return err
+	}
+	var armed *Point
+	for _, p := range all {
+		if p.State == StateArmed && (armed == nil || p.Stamp > armed.Stamp) {
+			armed = p
+		}
+	}
+	if armed == nil {
+		// Nothing was taken (FP_UPDATE_ROLLBACK=off, or an fp without Take).
+		return nil
+	}
+	var updateErr error
+	if failure != "" {
+		updateErr = errors.New(failure)
+	}
+	err = w.settle(ctx, armed, updateErr)
+	if failure != "" && err != nil && err.Error() == failure {
+		// The installer already reported its own failure; the point is recorded.
+		return nil
+	}
+	return err
+}
+
 // capture takes a point: on any failure nothing is left behind and the stack has
 // not been touched.
 func (w world) capture(ctx context.Context, o ApplyOptions, withData bool) (_ *Point, err error) {

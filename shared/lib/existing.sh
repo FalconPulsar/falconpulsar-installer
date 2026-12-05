@@ -629,7 +629,9 @@ EOF_SQL
 # was undone. The service would use the record in the database and leave the
 # file alone, so whatever was done with the previous version since then would
 # stay behind without a word. The upgrade stops here, before a service is
-# changed, and names the files. FP_DATABASE_MOVE=use-database goes on.
+# changed, and names the files. FP_DATABASE_MOVE=use-database goes on with the
+# record in the database; use-files sets that record aside so the files are
+# copied again (_fp_use_files_again).
 # Returns 0 to go on, 1 to stop. Does nothing when the database has no volume
 # yet: nothing can have been copied into it.
 fp_check_second_database_move() {
@@ -665,12 +667,100 @@ EOF_PATHS
         printf '%s' "$found" | while IFS= read -r path; do log_warn "  ${path}"; done
         return 0
     fi
+    if [ "${FP_DATABASE_MOVE:-}" = "use-files" ]; then
+        _fp_use_files_again "$home" "$profiles" "$found" "$copies"
+        return $?
+    fi
     log_error "The database already holds a copy of these records, from an earlier upgrade, and the files are here too:"
     printf '%s' "$found" | while IFS= read -r path; do log_error "  ${path}"; done
     log_error "The services would use the copy in the database and leave these files alone: anything done with the previous version since that upgrade would stay behind."
-    log_error "No service was changed. To go on with the copy in the database, run the upgrade again with FP_DATABASE_MOVE=use-database."
-    log_error "This installer does not replace the copy in the database with the files."
+    log_error "No service was changed. Run the upgrade again with one of:"
+    log_error "  FP_DATABASE_MOVE=use-database   go on with the copy in the database; the files stay and are not read"
+    log_error "  FP_DATABASE_MOVE=use-files      copy the files in again; the copy in the database is set aside, not dropped"
     return 1
+}
+
+# _fp_psql_admin <statement>: one statement list, one transaction, as the
+# database's administrator on the socket inside the container.
+_fp_psql_admin() {
+    docker exec -i falconpulsar-postgres psql -X -q -At -v ON_ERROR_STOP=1 -U postgres -d falconpulsar -c "$1"
+}
+
+# _fp_set_schema_aside <schema> <owner> <stamp>
+# Renames a service's schema to <schema>_pre_restore_<stamp> and puts an empty
+# one, owned by the same login, in its place: one transaction, so the name is
+# never without a schema. A schema with no table is left as it is. Prints the
+# new name of what was set aside. Nothing is dropped.
+_fp_set_schema_aside() {
+    local schema="$1" owner="$2" stamp="$3" n aside taken i=1
+    n="$(_fp_psql_admin "select count(*) from pg_tables where schemaname='${schema}'")" || return 1
+    [ "${n:-0}" -gt 0 ] 2>/dev/null || return 0
+    aside="${schema}_pre_restore_${stamp}"
+    while :; do
+        taken="$(_fp_psql_admin "select 1 from pg_namespace where nspname='${aside}'")" || return 1
+        [ "$taken" = "1" ] || break
+        i=$((i + 1))
+        [ "$i" -le 100 ] || return 1
+        aside="${schema}_pre_restore_${stamp}_${i}"
+    done
+    _fp_psql_admin "alter schema ${schema} rename to ${aside}; create schema ${schema} authorization ${owner}" >/dev/null || return 1
+    printf '%s\n' "$aside"
+}
+
+# _fp_use_files_again <home> <compose profile flags> <files found> <database copies>
+# FP_DATABASE_MOVE=use-files: the services that own the files found are
+# stopped, and each one's record in the database is set aside, so the service
+# copies its file in again at its next start. The AI Gateway keeps nine files
+# in two schemas, set aside together; that is refused unless every file the
+# database says it copied is there under its own name, because one that is not
+# would be left out of the new record. Returns 0 to go on, 1 to stop.
+_fp_use_files_again() {
+    local home="$1" profiles="${2:-}" found="$3" copies="$4"
+    local path name gwdir="" services="" pairs="" missing="" stamp pair aside asides=""
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        case "$path" in
+            */db/fp-agentics.db) case " $services " in *" ai-engine "*) ;; *) services="$services ai-engine"; pairs="$pairs engine:engine" ;; esac ;;
+            */command-center.db) case " $services " in *" copilot "*) ;; *) services="$services copilot"; pairs="$pairs copilot:copilot" ;; esac ;;
+            *)  gwdir="${path%/*}"
+                case " $services " in *" ai-gateway "*) ;; *) services="$services ai-gateway"; pairs="$pairs gateway:gateway gateway_history:gateway" ;; esac ;;
+        esac
+    done <<EOF_FOUND
+$found
+EOF_FOUND
+    if [ -n "$gwdir" ]; then
+        while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            [ -f "${gwdir}/${name}" ] || missing="${missing} ${name}"
+        done <<EOF_NAMES
+$(printf '%s\n' "$copies" | sed -n 's/^gateway|//p')
+EOF_NAMES
+        if [ -n "$missing" ]; then
+            log_error "The database holds the AI Gateway's copy of:${missing}"
+            log_error "and no file of that name is in ${gwdir}. Replacing the copy in the database would leave it out. No service was changed."
+            return 1
+        fi
+    fi
+    # A record is never renamed under a service that may be writing to it.
+    # shellcheck disable=SC2086  # word-splitting of both lists is intended
+    if ! ( cd "$home" && docker compose $profiles stop $services ) >/dev/null 2>&1; then
+        log_error "These could not be stopped, so the copy in the database was left as it is:${services}"
+        return 1
+    fi
+    stamp="$(date -u +%Y%m%d_%H%M%S)"
+    for pair in $pairs; do
+        if ! aside="$(_fp_set_schema_aside "${pair%%:*}" "${pair##*:}" "$stamp")"; then
+            log_error "The copy in the database could not be set aside (schema ${pair%%:*})."
+            [ -z "$asides" ] || log_error "Set aside before that, and still in the database:${asides}"
+            log_error "These stopped and were not started again:${services}. No file was changed."
+            return 1
+        fi
+        [ -z "$aside" ] || asides="${asides} ${aside}"
+    done
+    log_warn "FP_DATABASE_MOVE=use-files: the files are copied into the database again. These are read:"
+    printf '%s' "$found" | while IFS= read -r path; do log_warn "  ${path}"; done
+    [ -z "$asides" ] || log_warn "The copy the database held was set aside, not dropped:${asides}. fp cleanup lists it."
+    return 0
 }
 
 # fp_restore_legacy_store_files <home> <since>
@@ -739,11 +829,91 @@ fp_database_move_failed() {
 fp_try_upgrade_fastpath() {
     local rc=0
     _FP_DB_MOVE_SINCE=""
+    _FP_ROLLBACK_FP=""
     _fp_upgrade_fastpath_run "$@" || rc=$?
     # A failure after the services' first start with the database: their
     # files go back under their own names (nothing happens otherwise).
     if [ "$rc" -eq 2 ]; then fp_database_move_failed "$1"; fi
+    # The rollback point taken before the first change learns how it went.
+    if [ "$rc" -eq 0 ]; then fp_settle_rollback_point "$1" ""; fi
+    if [ "$rc" -eq 2 ]; then fp_settle_rollback_point "$1" "the installer's upgrade in place did not finish"; fi
     return "$rc"
+}
+
+# ── The way back from an upgrade in place ───────────────────────────────
+# Before the upgrade changes anything, fp takes a rollback point: the running
+# images under a local tag, the stack files, and a backup of the data.
+# `fp rollback` returns to it. The same point `fp update --apply` takes.
+#
+# It needs an fp that can take one: the one this installer brought
+# (FP_LOCAL_FP_BINARY), else the one already installed. With neither, the
+# upgrade goes on and says there is no way back: an fp too old to take a
+# point is exactly what this upgrade replaces.
+#
+# FP_SKIP_ROLLBACK_POINT=1 passes the step over. FP_UPDATE_ROLLBACK in .env
+# (full, images, off) is fp's own switch and is honoured by fp.
+_fp_rollback_capable_fp() {
+    local home="$1" candidate
+    for candidate in "${FP_LOCAL_FP_BINARY:-}" "${home}/bin/fp"; do
+        [ -n "$candidate" ] && [ -x "$candidate" ] || continue
+        if "$candidate" rollback --help 2>/dev/null | grep -q -- '--take'; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+fp_take_rollback_point() {
+    local home="$1" fp_bin
+    _FP_ROLLBACK_FP=""
+    _FP_ROLLBACK_HOME="$home"
+    if [ "${FP_SKIP_ROLLBACK_POINT:-}" = "1" ]; then
+        log_warn "FP_SKIP_ROLLBACK_POINT=1: this upgrade keeps no way back"
+        return 0
+    fi
+    if ! fp_bin="$(_fp_rollback_capable_fp "$home")"; then
+        log_warn "the fp on this machine cannot take a rollback point, so this upgrade keeps no way back (the next one will)"
+        return 0
+    fi
+    log_step "Taking a rollback point, so this upgrade can be undone with fp rollback"
+    # As the stack's owner: the point's files must be the owner's, and the
+    # backup's snapshots are written by the services' own user.
+    if ! _fp_as_stack_owner "$home" env FP_HOME="$home" "$fp_bin" rollback --take --best-effort; then
+        # The owner may not be allowed to use Docker; the caller is.
+        if [ -n "$_FP_STACK_OWNER" ] && env FP_HOME="$home" "$fp_bin" rollback --take --best-effort; then
+            log_warn "the rollback point was taken as $(id -un), not as ${_FP_STACK_OWNER}"
+            _FP_ROLLBACK_FP="$fp_bin"
+            return 0
+        fi
+        log_error "the rollback point could not be taken, and nothing was changed"
+        log_error "to upgrade with no way back: FP_SKIP_ROLLBACK_POINT=1"
+        return 1
+    fi
+    _FP_ROLLBACK_FP="$fp_bin"
+    return 0
+}
+
+# fp_settle_rollback_point <home> <failure, empty when the upgrade finished>
+fp_settle_rollback_point() {
+    local home="$1" failure="$2"
+    [ -n "${_FP_ROLLBACK_FP:-}" ] || return 0
+    if [ -n "$failure" ]; then
+        _fp_as_stack_owner "$home" env FP_HOME="$home" "$_FP_ROLLBACK_FP" rollback --settle-failed "$failure" || true
+    else
+        _fp_as_stack_owner "$home" env FP_HOME="$home" "$_FP_ROLLBACK_FP" rollback --settle \
+            || log_warn "the rollback point could not be recorded as finished; fp rollback --list shows it"
+    fi
+    _FP_ROLLBACK_FP=""
+}
+
+# fp_on_fatal <reason>: the installer is about to stop on an error (die, or
+# the ERR trap). If this upgrade took a rollback point, the point learns the
+# upgrade failed; fp rollback --list then says so. Settling clears
+# _FP_ROLLBACK_FP, so it happens once.
+fp_on_fatal() {
+    [ -n "${_FP_ROLLBACK_FP:-}" ] && [ -n "${_FP_ROLLBACK_HOME:-}" ] || return 0
+    fp_settle_rollback_point "$_FP_ROLLBACK_HOME" "${1:-the installer stopped on an error}"
 }
 
 _fp_upgrade_fastpath_run() {
@@ -769,6 +939,9 @@ _fp_upgrade_fastpath_run() {
             return 2
         fi
     fi
+
+    # Before anything is changed: the way back.
+    fp_take_rollback_point "$home" || return 2
 
     # Before anything is changed: when the services still keep their records
     # in files, this upgrade moves them into the database, and a backup is

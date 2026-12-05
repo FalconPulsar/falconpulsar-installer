@@ -92,6 +92,8 @@ var (
 
 	readDatabaseCopies = databackup.ReadDatabaseCopies
 
+	useFilesAgain = databackup.UseFilesAgain
+
 	databaseRunning = func(ctx context.Context) bool { return containerRunning(ctx, "falconpulsar-postgres") }
 
 	waitDatabaseHealthy = func(ctx context.Context) bool {
@@ -247,7 +249,8 @@ func (m *databaseMove) backupFirst(ctx context.Context, stdout, stderr io.Writer
 // failed or was undone. The service would use the record in the database and
 // leave the file alone, so whatever was done with the previous version since
 // then would stay behind without a word. FP_DATABASE_MOVE=use-database goes
-// on. Runs before a service is changed; the database alone is started if it
+// on with the record in the database; use-files sets that record aside so the
+// files are copied again. Runs before a service is changed; the database alone is started if it
 // is not running, to be asked.
 func (m *databaseMove) checkSecondAttempt(ctx context.Context, stdout, stderr io.Writer) error {
 	if !m.pending() {
@@ -268,10 +271,36 @@ func (m *databaseMove) checkSecondAttempt(ctx context.Context, stdout, stderr io
 	if len(found) == 0 {
 		return nil
 	}
-	if os.Getenv("FP_DATABASE_MOVE") == "use-database" {
+	switch os.Getenv("FP_DATABASE_MOVE") {
+	case "use-database":
 		fmt.Fprintln(stdout, "FP_DATABASE_MOVE=use-database: the record in the database is used. These files stay where they are and are not read:")
 		for _, s := range found {
 			fmt.Fprintf(stdout, "  %s\n", s.Path)
+		}
+		return nil
+	case "use-files":
+		// The services that own these records are stopped first: a record is
+		// never renamed under a service that may be writing to it.
+		services := databackup.ComposeServicesOf(found)
+		if err := composeRun(ctx, io.Discard, stderr, append([]string{"stop"}, services...)...); err != nil {
+			fmt.Fprintf(stderr, "%s could not be stopped, so the copy in the database was left as it is.\n", strings.Join(services, ", "))
+			return errors.New("the services could not be stopped")
+		}
+		asides, err := useFilesAgain(ctx, m.env, found, copies)
+		if err != nil {
+			fmt.Fprintf(stderr, "The copy in the database could not be set aside: %v\n", err)
+			if len(asides) > 0 {
+				fmt.Fprintf(stderr, "Set aside before that, and still in the database: %s\n", strings.Join(asides, ", "))
+			}
+			fmt.Fprintf(stderr, "%s stopped and were not started again. No file was changed.\n", strings.Join(services, ", "))
+			return errors.New("the copy in the database could not be set aside")
+		}
+		fmt.Fprintln(stdout, "FP_DATABASE_MOVE=use-files: the files are copied into the database again. These are read:")
+		for _, s := range found {
+			fmt.Fprintf(stdout, "  %s\n", s.Path)
+		}
+		if len(asides) > 0 {
+			fmt.Fprintf(stdout, "The copy the database held was set aside, not dropped: %s. fp cleanup lists it.\n", strings.Join(asides, ", "))
 		}
 		return nil
 	}
@@ -280,8 +309,9 @@ func (m *databaseMove) checkSecondAttempt(ctx context.Context, stdout, stderr io
 		fmt.Fprintf(stderr, "  %s\n", s.Path)
 	}
 	fmt.Fprintln(stderr, "The services would use the copy in the database and leave these files alone: anything done with the previous version since that update would stay behind.")
-	fmt.Fprintln(stderr, "No service was changed. To go on with the copy in the database, run the update again with FP_DATABASE_MOVE=use-database.")
-	fmt.Fprintln(stderr, "This update does not replace the copy in the database with the files.")
+	fmt.Fprintln(stderr, "No service was changed. Run the update again with one of:")
+	fmt.Fprintln(stderr, "  FP_DATABASE_MOVE=use-database   go on with the copy in the database; the files stay and are not read")
+	fmt.Fprintln(stderr, "  FP_DATABASE_MOVE=use-files      copy the files in again; the copy in the database is set aside, not dropped")
 	return errors.New("the database already holds a copy of the services' records")
 }
 

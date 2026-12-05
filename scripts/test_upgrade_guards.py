@@ -191,7 +191,8 @@ class UpgradeGuards(unittest.TestCase):
             self.assertIn('rc:1', result.stdout)
             self.assertIn('No service was changed', result.stderr)
             self.assertIn('FP_DATABASE_MOVE=use-database', result.stderr)
-            named = [line.strip() for line in result.stderr.splitlines() if line.startswith('  ')]
+            self.assertIn('FP_DATABASE_MOVE=use-files', result.stderr)
+            named = [line.strip() for line in result.stderr.splitlines() if line.startswith('  /')]
             self.assertEqual(named, [f'{home}/ai-gateway-data/conversations.db', f'{home}/ai-engine-data/db/fp-agentics.db'])
 
     def test_a_second_attempt_goes_on_when_the_operator_chose_the_database(self):
@@ -201,6 +202,81 @@ class UpgradeGuards(unittest.TestCase):
             self.assertIn('rc:0', result.stdout)
             self.assertIn('are not read', result.stderr)
             self.assertIn(f'{home}/copilot-data/command-center.db', result.stderr)
+
+    # A database that answers by statement, and records what changed it.
+    DOCKER_SQL = r'''
+docker() {
+  case "$1" in
+    volume) return 0 ;;
+    compose) shift; echo "compose $*" >> "$CALLS"; return 0 ;;
+    exec)
+      local sql=""
+      while [ $# -gt 0 ]; do if [ "$1" = "-c" ]; then sql="$2"; fi; shift; done
+      if [ -z "$sql" ]; then cat >/dev/null; printf "%s\n" "$COPIES"; return 0; fi
+      case "$sql" in
+        "select count(*)"*) if [ -n "${EMPTY:-}" ] && [ "${sql%"'$EMPTY'"}" != "$sql" ]; then echo 0; else echo 5; fi ;;
+        "select 1 from pg_namespace"*) ;;
+        *) echo "sql $sql" >> "$CALLS"
+           if [ -n "${REFUSE:-}" ] && [ "${sql#"$REFUSE"}" != "$sql" ]; then return 1; fi ;;
+      esac ;;
+    *) echo "running healthy" ;;
+  esac
+}
+date() { echo 20261205_101500; }
+log_error() { echo "$*" >&2; }
+'''
+
+    def use_files(self, home, copies, env=''):
+        calls = Path(home).parent / 'calls'
+        calls.write_text('')
+        result = self.shell(self.LOGS + self.DOCKER_SQL + f'CALLS="{calls}"; COPIES="{copies}"; FP_DATABASE_MOVE=use-files; {env}\n'
+                            f'fp_check_second_database_move "{home}" "--profile copilot"; echo "rc:$?"')
+        return result, calls.read_text().splitlines()
+
+    def test_use_files_stops_the_owners_and_sets_their_records_aside(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=('ai-gateway-data/conversations.db', 'ai-gateway-data/ssr.db',
+                                          'ai-engine-data/db/fp-agentics.db', 'copilot-data/command-center.db'))
+            result, calls = self.use_files(home, 'engine|27\ncopilot|0\ngateway|conversations.db')
+            self.assertIn('rc:0', result.stdout, result.stderr)
+            self.assertEqual(calls, [
+                'compose --profile copilot up -d postgres',
+                'compose --profile copilot stop ai-gateway ai-engine',
+                'sql alter schema gateway rename to gateway_pre_restore_20261205_101500; create schema gateway authorization gateway',
+                'sql alter schema gateway_history rename to gateway_history_pre_restore_20261205_101500; create schema gateway_history authorization gateway',
+                'sql alter schema engine rename to engine_pre_restore_20261205_101500; create schema engine authorization engine'])
+            self.assertIn('These are read', result.stderr)
+            self.assertIn('set aside, not dropped: gateway_pre_restore_20261205_101500 gateway_history_pre_restore_20261205_101500 '
+                          'engine_pre_restore_20261205_101500. fp cleanup lists it', result.stderr)
+            # Command Center's record holds no row: it is not named and not touched.
+            self.assertNotIn('copilot_pre_restore', result.stderr)
+
+    def test_use_files_leaves_a_schema_with_no_table_as_it_is(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=('ai-gateway-data/conversations.db',))
+            result, calls = self.use_files(home, 'gateway|conversations.db', 'EMPTY=gateway_history')
+            self.assertIn('rc:0', result.stdout, result.stderr)
+            self.assertEqual([c for c in calls if c.startswith('sql')],
+                             ['sql alter schema gateway rename to gateway_pre_restore_20261205_101500; create schema gateway authorization gateway'])
+
+    def test_use_files_refuses_when_a_gateway_file_the_database_copied_is_not_here(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=('ai-gateway-data/conversations.db',))
+            result, calls = self.use_files(home, 'gateway|conversations.db\ngateway|knowledge.db')
+            self.assertIn('rc:1', result.stdout)
+            self.assertIn('knowledge.db', result.stderr)
+            self.assertIn('No service was changed', result.stderr)
+            self.assertEqual(calls, ['compose --profile copilot up -d postgres'])
+
+    def test_use_files_stops_when_a_service_or_a_rename_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=('ai-engine-data/db/fp-agentics.db', 'copilot-data/command-center.db'))
+            result, calls = self.use_files(home, 'engine|3\ncopilot|2', 'REFUSE="alter schema copilot"')
+            self.assertIn('rc:1', result.stdout)
+            self.assertIn('could not be set aside (schema copilot)', result.stderr)
+            self.assertIn('still in the database: engine_pre_restore_20261205_101500', result.stderr)
+            self.assertIn('stopped and were not started again: ai-engine copilot', result.stderr)
+            self.assertTrue((home / 'copilot-data/command-center.db').exists())
 
     def test_a_first_attempt_is_not_stopped(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -224,9 +300,97 @@ class UpgradeGuards(unittest.TestCase):
             self.assertIn('rc:1', result.stdout)
             self.assertIn('could not be asked', result.stderr)
 
+    # ── The rollback point the upgrade takes first ─────────────────────────
+    # A fake fp that can take a point: it says so in its help, and writes every
+    # call it gets to <home>/calls.
+    CAPABLE = ('[ -n "$FP_HOME" ] && echo "$*" >> "$FP_HOME/calls"\n'
+               'case "$*" in "rollback --help") echo "  --take   take a rollback point";; esac\n')
+    UPGRADE = ('fp_registry_ensure_access() { return 0; }; docker() { echo "docker $*" >&2; }\n'
+               'fp_compose_pull_with_retry() { echo "docker pull" >&2; return 2; }\n')
+
+    def upgrade(self, home, env=''):
+        return self.shell(self.LOGS + self.UPGRADE +
+                          f'{env} FP_INSTALL_ACTION=upgrade REPO_ROOT="{ROOT}"; fp_try_upgrade_fastpath "{home}"')
+
+    def calls(self, home):
+        return (home / 'calls').read_text().splitlines() if (home / 'calls').exists() else []
+
+    def test_a_point_is_taken_before_anything_changes_and_learns_the_upgrade_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=())
+            self.fake_fp(home, self.CAPABLE)
+            result = self.upgrade(home)       # the pull is made to fail
+            self.assertEqual(result.returncode, 2, result.stderr)
+            calls = self.calls(home)
+            self.assertEqual(calls[0], 'rollback --take --best-effort', calls)
+            self.assertEqual(calls[-1], "rollback --settle-failed the installer's upgrade in place did not finish", calls)
+
+    def test_a_fatal_stop_after_the_point_tells_the_point_once(self):
+        common = ROOT / 'shared' / 'lib' / 'common.sh'
+        for stop, reason in (('die "the AI Gateway did not become healthy"', 'the AI Gateway did not become healthy'),
+                             ('on_error 1405', 'the installer failed at line 1405')):
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory() as tmp:
+                home = self.stack(tmp, files=())
+                self.fake_fp(home, self.CAPABLE)
+                result = subprocess.run(
+                    ['bash', '-c', f'. "{common}"\n. "{EXISTING}"\n' + self.LOGS +
+                     f'fp_take_rollback_point "{home}" || exit 9\n{stop}\necho not reached'],
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn('not reached', result.stdout)
+                self.assertEqual(self.calls(home), ['rollback --take --best-effort', f'rollback --settle-failed {reason}'])
+        # No point was taken: a fatal stop calls nothing.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=())
+            self.fake_fp(home, self.CAPABLE)
+            result = subprocess.run(['bash', '-c', f'. "{common}"\n. "{EXISTING}"\ndie "stopped early"'],
+                                    capture_output=True, text=True)
+            self.assertEqual((result.returncode, self.calls(home)), (1, []))
+
+    def test_a_point_that_cannot_be_taken_stops_the_upgrade_with_nothing_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=())
+            self.fake_fp(home, self.CAPABLE + 'case "$*" in *--take*) exit 1;; esac\n')
+            before = (home / 'compose.yml').read_text()
+            result = self.upgrade(home)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('nothing was changed', result.stderr)
+            self.assertIn('FP_SKIP_ROLLBACK_POINT=1', result.stderr)
+            self.assertNotIn('docker ', result.stderr)
+            self.assertEqual((home / 'compose.yml').read_text(), before)
+            self.assertNotIn('--settle', ' '.join(self.calls(home)))
+
+    def test_an_fp_that_cannot_take_a_point_does_not_stop_the_upgrade(self):
+        for body in ['exit 0\n', None]:      # an older fp, no fp at all
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                home = self.stack(tmp, files=())
+                if body is not None: self.fake_fp(home, body)
+                result = self.upgrade(home)
+                self.assertIn('keeps no way back', result.stderr)
+                self.assertIn('docker pull', result.stderr)     # it went on to the pull
+
+    def test_the_operator_can_pass_the_point_over(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=())
+            self.fake_fp(home, self.CAPABLE)
+            result = self.upgrade(home, env='FP_SKIP_ROLLBACK_POINT=1')
+            self.assertIn('keeps no way back', result.stderr)
+            self.assertEqual(self.calls(home), [])
+
+    def test_the_installers_own_fp_is_preferred_to_the_installed_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=())
+            self.fake_fp(home, 'exit 0\n')                      # installed: too old
+            new = Path(tmp) / 'new-fp'
+            new.write_text('#!/bin/sh\n' + self.CAPABLE)
+            new.chmod(0o755)
+            self.upgrade(home, env=f'FP_LOCAL_FP_BINARY="{new}"')
+            self.assertIn('rollback --take --best-effort', self.calls(home))
+
     def test_the_upgrade_runs_the_three_steps_in_their_places(self):
         body = EXISTING.read_text().split('_fp_upgrade_fastpath_run() {', 1)[1]
         order = [body.index(mark) for mark in (
+            'fp_take_rollback_point "$home" || return 2',               # the way back, first
             'fp_backup_before_database_move "$home" || return 2',       # before anything is changed
             'cp "${shared_dir}/compose.yml" "${home}/compose.yml"',
             'fp_check_second_database_move "$home" "$_fp_profiles" || return 2',

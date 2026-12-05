@@ -37,6 +37,11 @@ the restored data" something the rig can see, whatever a given release migrates.
 | `chain3` | No backup key, `--no-backup`, `--software-only`, `--data`, `--backup-dir`, `FP_UPDATE_MODE=auto`, `FP_UPDATE_ROLLBACK=off` |
 | `chain4` | `fp update --apply` through the installer's real fast path, which replaces `compose.yml` |
 | `chain5` | The operator is root (`sudo fp`) and the stack belongs to another user |
+| `move` | Update from SQLite files into the database, `fp rollback` across the move, forward again |
+| `db` | Update and rollback with every record already in the database: the database is placed from the point's dump and the one it replaces is set aside |
+| `installer` | The installer's Upgrade in place takes the point, settles it, and settles it as failed when the installer stops |
+| `second` | An update whose Gateway crashes after the Engine and Command Center copied; the next update is backed up although the Gateway keeps restarting, stops and names both choices; `FP_DATABASE_MOVE=use-files`; then `fp cleanup` (young items stay, files stay while the database is stopped, `--older-than 0` removes all, rollback points untouched) |
+| `real <folder>` | `rig.sh real <folder>`: a copy of a real installation from before the database (its data folders, `.env`, `gateway.yaml`, `compose.yml`), with the rig's network cut so the copy cannot read devices, send mail or call a model provider. The installer's upgrade moves it; every table is counted in its file and in the database; `fp rollback` returns across the move; the installer moves it again. Prints table names and counts, never a row, and removes the copy when it ends |
 
 Run the chains again with `RIG_DAEMON_ARGS="--feature containerd-snapshotter=false"`
 at `up` for the classic image store.

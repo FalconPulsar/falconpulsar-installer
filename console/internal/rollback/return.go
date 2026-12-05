@@ -212,6 +212,15 @@ func (w world) returnTo(ctx context.Context, o ReturnOptions) error {
 			if err != nil {
 				return unfinished("placing the data", err)
 			}
+			// The files are back. The database's record goes back through its
+			// own server, the kept one, started alone.
+			dbAside, err := w.placeDatabase(ctx, p, env, archive, info, profiles)
+			if err != nil {
+				return unfinished("placing the database", err)
+			}
+			if dbAside != "" {
+				asides = append(asides, dbAside)
+			}
 		}
 	}
 	for _, s := range only {
@@ -289,6 +298,63 @@ func (w world) returnTo(ctx context.Context, o ReturnOptions) error {
 	fmt.Fprintln(w.stdout, "fp update still sees the newer version as an update. fp update --apply goes forward again and takes a new point.")
 	fmt.Fprintln(w.stdout, "Rollback complete.")
 	return nil
+}
+
+// databaseService is the compose service, and the archive's name, of the
+// stack's database.
+const databaseService = "postgres"
+
+// placeDatabase loads the archive's database dump, when the archive has one
+// and the software being returned to runs a database.
+//
+// compose.yml is off its path at this point, so nothing can start. The
+// database is the one exception, and a safe one: it is started alone
+// (--no-deps), from the point's own compose.yml and so from the kept image,
+// and it reads no service's files. The services that use it stay removed
+// until the dump is in and compose.yml is back.
+//
+// The database in place is renamed, never dropped (databackup.RestorePostgres),
+// and a second run after an interruption does the same again from the start.
+func (w world) placeDatabase(ctx context.Context, p *Point, env databackup.Env, archive string,
+	info databackup.ArchiveInfo, profiles []string) (string, error) {
+	inArchive := false
+	for _, s := range info.Manifest.Services {
+		inArchive = inArchive || s == databaseService
+	}
+	inPoint := false
+	for _, s := range p.Services {
+		inPoint = inPoint || s.Name == databaseService
+	}
+	switch {
+	case !inArchive && !inPoint:
+		return "", nil
+	case !inArchive:
+		// The software being returned to keeps records in the database, and
+		// this archive has none of it: the database stays as the newer
+		// software left it.
+		fmt.Fprintf(w.stderr, "⚠ %s holds no database dump: the database is left as the newer software left it.\n", archive)
+		return "", nil
+	case !inPoint || !env.PostgresEnabled:
+		// The software being returned to runs no database, so there is
+		// nowhere to load the dump and nothing that would read it.
+		fmt.Fprintln(w.stderr, "⚠ The archive holds a database dump, but the software being returned to runs no database: the dump is not loaded.")
+		return "", nil
+	}
+	fmt.Fprintln(w.stdout, "Placing the database: starting it alone, from the kept image …")
+	args := []string{"-f", filepath.Join(p.dir, stackDir, composeFile), "--project-directory", w.home,
+		"up", "-d", "--no-deps", databaseService}
+	if err := w.compose(ctx, w.stdout, w.stderr, profiles, args...); err != nil {
+		return "", fmt.Errorf("starting the database: %w", err)
+	}
+	if !w.waitDB(ctx, w.healthDeadline) {
+		return "", errors.New("the database did not become healthy (docker logs falconpulsar-postgres)")
+	}
+	aside, err := w.restoreDB(ctx, env, archive)
+	if err != nil {
+		return "", err
+	}
+	// restoreDB's answer already names the database and how to drop it.
+	return aside, nil
 }
 
 func versionOf(s Service) string {

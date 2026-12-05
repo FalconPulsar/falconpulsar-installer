@@ -36,6 +36,13 @@ type fake struct {
 	// onRestore lets a test look at the world while the data is being placed.
 	onRestore func()
 	unhealthy bool
+	// withDB gives the stack a database: a service, a dump in the archive and
+	// its passwords in .env.
+	withDB       bool
+	dbUnhealthy  bool
+	restoreDBErr error
+	// onRestoreDB lets a test look at the world while the dump is loaded.
+	onRestoreDB func()
 }
 
 func newFake(t *testing.T) (*fake, world) {
@@ -59,12 +66,26 @@ func newFake(t *testing.T) (*fake, world) {
 			if _, err := os.Stat(archive); err != nil {
 				return databackup.ArchiveInfo{}, err
 			}
+			services := []string{"gateway", "core", "config"}
+			if f.withDB {
+				services = append(services, "postgres")
+			}
 			return databackup.ArchiveInfo{
-				Manifest:     databackup.Manifest{Services: []string{"gateway", "core", "config"}, CreatedAt: "then"},
+				Manifest:     databackup.Manifest{Services: services, CreatedAt: "then"},
 				ServiceBytes: map[string]int64{"gateway": 1, "core": 1},
 			}, nil
 		},
-		loadEnv:    func(h string) databackup.Env { return databackup.Env{Home: h, CoreDir: filepath.Join(h, "data")} },
+		loadEnv: func(h string) databackup.Env {
+			return databackup.Env{Home: h, CoreDir: filepath.Join(h, "data"), PostgresEnabled: f.withDB}
+		},
+		restoreDB: func(context.Context, databackup.Env, string) (string, error) {
+			f.log("restore database")
+			if f.onRestoreDB != nil {
+				f.onRestoreDB()
+			}
+			return "falconpulsar_pre_restore_x", f.restoreDBErr
+		},
+		waitDB:     func(context.Context, time.Duration) bool { return !f.dbUnhealthy },
 		free:       func(string) (int64, error) { return 1 << 50, nil },
 		markCore:   func(databackup.Env) (string, error) { return "marker", nil },
 		unmarkCore: func(databackup.Env, string) {},
@@ -167,6 +188,12 @@ func (f *fake) docker(_ context.Context, args ...string) (string, error) {
 }
 
 func (f *fake) composeOut(_ context.Context, _ []string, args ...string) (string, error) {
+	if f.withDB {
+		return `{"services":{
+		"core":{"image":"reg/core:latest","container_name":"falconpulsar-core"},
+		"postgres":{"image":"reg/postgres:latest","container_name":"falconpulsar-postgres"},
+		"ui":{"image":"reg/ui:latest","container_name":"falconpulsar-ui"}}}`, nil
+	}
 	return `{"services":{
 		"core":{"image":"reg/core:latest","container_name":"falconpulsar-core"},
 		"ui":{"image":"reg/ui:latest","container_name":"falconpulsar-ui"}}}`, nil
@@ -174,6 +201,17 @@ func (f *fake) composeOut(_ context.Context, _ []string, args ...string) (string
 
 func (f *fake) composeRun(_ context.Context, _, _ io.Writer, _ []string, args ...string) error {
 	f.log("compose %s", strings.Join(args, " "))
+	if args[0] == "-f" {
+		// The database alone, from a compose file that is not on its path.
+		if _, err := os.Stat(args[1]); err != nil {
+			return err
+		}
+		if strings.Join(args[2:], " ") != "--project-directory "+f.home+" up -d --no-deps postgres" {
+			return fmt.Errorf("unexpected compose %v", args)
+		}
+		f.containers["falconpulsar-postgres"] = f.images["reg/postgres:latest"]
+		return nil
+	}
 	switch args[0] {
 	case "up":
 		if !f.composeExists() {
@@ -181,6 +219,9 @@ func (f *fake) composeRun(_ context.Context, _, _ io.Writer, _ []string, args ..
 		}
 		f.containers["falconpulsar-core"] = f.images["reg/core:latest"]
 		f.containers["falconpulsar-ui"] = f.images["reg/ui:latest"]
+		if f.withDB {
+			f.containers["falconpulsar-postgres"] = f.images["reg/postgres:latest"]
+		}
 	case "rm":
 		f.containers = map[string]string{}
 	}
@@ -628,5 +669,191 @@ func TestEnvFileValueLastOneWins(t *testing.T) {
 	_ = os.WriteFile(p, []byte("# FP_VERSION=commented\nFP_VERSION=1\nFP_VERSION=\"2\"\n"), 0o600)
 	if got := envFileValue(p, "FP_VERSION"); got != "2" {
 		t.Errorf("got %q", got)
+	}
+}
+
+// A stack with a database: the fake's daemon and files, with the service, its
+// image and its container added before the point is taken.
+func capturedAndUpdatedWithDB(t *testing.T) (*fake, world, *Point) {
+	t.Helper()
+	f, w := newFake(t)
+	f.withDB = true
+	f.images["reg/postgres:latest"] = imgA + "p"
+	f.containers["falconpulsar-postgres"] = imgA + "p"
+	p, err := w.capture(context.Background(), ApplyOptions{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.update()
+	f.images["reg/postgres:latest"] = imgB + "p"
+	f.containers["falconpulsar-postgres"] = imgB + "p"
+	if err := w.settle(context.Background(), p, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.events = nil
+	return f, w, p
+}
+
+func TestRollbackLoadsTheDatabaseThroughTheKeptServerAlone(t *testing.T) {
+	f, w, p := capturedAndUpdatedWithDB(t)
+	saw := false
+	f.onRestoreDB = func() {
+		saw = true
+		// The kept database server, and nothing else, runs while its dump goes in.
+		if len(f.containers) != 1 || f.containers["falconpulsar-postgres"] != imgA+"p" {
+			t.Errorf("containers while the database is placed: %v", f.containers)
+		}
+		if f.composeExists() {
+			t.Error("compose.yml is on its path while the database is placed")
+		}
+		if _, err := os.Stat(guardPath(f.home)); err != nil {
+			t.Errorf("no guard while the database is placed: %v", err)
+		}
+	}
+	if err := w.returnTo(context.Background(), ReturnOptions{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !saw {
+		t.Fatalf("the database was not placed: %v", f.events)
+	}
+	files, db, up := index(f.events, "restore"), index(f.events, "restore database"), index(f.events, "compose up -d")
+	if files < 0 || db < files || up < db {
+		t.Fatalf("order is not files, database, start: %v", f.events)
+	}
+	alone := "compose -f " + filepath.Join(p.dir, stackDir, composeFile) + " --project-directory " + f.home + " up -d --no-deps postgres"
+	if at := index(f.events, alone); at < files || at > db {
+		t.Fatalf("the database was not started alone between the files and its dump: %v", f.events)
+	}
+	if f.containers["falconpulsar-postgres"] != imgA+"p" || f.containers["falconpulsar-core"] != imgA {
+		t.Errorf("running %v", f.containers)
+	}
+}
+
+func TestRollbackStopsWhenTheDatabaseCannotBePlaced(t *testing.T) {
+	for name, breakIt := range map[string]func(*fake){
+		"not healthy":     func(f *fake) { f.dbUnhealthy = true },
+		"dump not loaded": func(f *fake) { f.restoreDBErr = errors.New("pg_restore failed") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, w, _ := capturedAndUpdatedWithDB(t)
+			breakIt(f)
+			err := w.returnTo(context.Background(), ReturnOptions{Yes: true})
+			if err == nil || !strings.Contains(err.Error(), "placing the database") {
+				t.Fatalf("err = %v", err)
+			}
+			// Nothing but the database may be running, and nothing can start.
+			if f.composeExists() {
+				t.Error("compose.yml is back on its path after a failed database step")
+			}
+			if _, ok := f.containers["falconpulsar-core"]; ok {
+				t.Errorf("a service started: %v", f.containers)
+			}
+			if _, err := os.Stat(guardPath(f.home)); err != nil {
+				t.Errorf("the guard is gone: %v", err)
+			}
+			if index(f.events, "compose up -d") >= 0 {
+				t.Errorf("the stack was started: %v", f.events)
+			}
+			// A second run, with the fault gone, finishes.
+			f.dbUnhealthy, f.restoreDBErr = false, nil
+			if err := w.returnTo(context.Background(), ReturnOptions{Yes: true}); err != nil {
+				t.Fatalf("second run: %v", err)
+			}
+			if f.containers["falconpulsar-core"] != imgA || !f.composeExists() {
+				t.Errorf("after the second run: %v", f.containers)
+			}
+		})
+	}
+}
+
+// An archive from before the stack had a database, or software that runs
+// none: no dump is loaded and the rollback goes on.
+func TestRollbackWithoutADumpOrADatabaseLoadsNothing(t *testing.T) {
+	f, w, _ := capturedAndUpdated(t) // the point has no database
+	f.withDB = true                  // the archive and the stack now do
+	if err := w.returnTo(context.Background(), ReturnOptions{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if index(f.events, "restore database") >= 0 {
+		t.Errorf("a dump was loaded for software that runs no database: %v", f.events)
+	}
+}
+
+// The installer's Upgrade in place takes the point and records the outcome in
+// two separate runs of fp.
+func TestTakeThenSettleAcrossTwoRuns(t *testing.T) {
+	f, w := newFake(t)
+	if err := w.take(context.Background(), ApplyOptions{}, true); err != nil {
+		t.Fatal(err)
+	}
+	all, _ := w.points()
+	if len(all) != 1 || all[0].State != StateArmed || all[0].Data == nil {
+		t.Fatalf("after take: %+v", all)
+	}
+	f.update()
+	if err := w.settleArmed(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if all, _ = w.points(); len(all) != 1 || all[0].State != StateApplied {
+		t.Fatalf("after settle: %+v", all)
+	}
+	// A second settle finds nothing armed and says nothing.
+	if err := w.settleArmed(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSettleRecordsTheInstallersFailureAndKeepsThePoint(t *testing.T) {
+	f, w := newFake(t)
+	if err := w.take(context.Background(), ApplyOptions{}, true); err != nil {
+		t.Fatal(err)
+	}
+	f.update()
+	if err := w.settleArmed(context.Background(), "the AI Gateway did not report healthy"); err != nil {
+		t.Fatalf("the installer's own failure came back as an error: %v", err)
+	}
+	all, _ := w.points()
+	if len(all) != 1 || all[0].State != StateUpdateFailed || all[0].UpdateError != "the AI Gateway did not report healthy" {
+		t.Fatalf("after a failed upgrade: %+v", all)
+	}
+	// It is the way back.
+	if err := w.returnTo(context.Background(), ReturnOptions{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if f.containers["falconpulsar-core"] != imgA {
+		t.Errorf("running %v", f.containers)
+	}
+}
+
+func TestTakeWithoutTheDataOnlyWhenAskedTo(t *testing.T) {
+	f, w := newFake(t)
+	w.backup = func(context.Context, databackup.Env, string, databackup.BackupOptions) (databackup.Manifest, error) {
+		return databackup.Manifest{}, errors.New("no backup key")
+	}
+	if err := w.take(context.Background(), ApplyOptions{}, false); err == nil {
+		t.Fatal("a failed backup took a point without being asked to")
+	}
+	if all, _ := w.points(); len(all) != 0 {
+		t.Fatalf("%d point(s) left behind", len(all))
+	}
+	var said bytes.Buffer
+	w.stderr = &said
+	if err := w.take(context.Background(), ApplyOptions{}, true); err != nil {
+		t.Fatal(err)
+	}
+	all, _ := w.points()
+	if len(all) != 1 || all[0].State != StateArmed || all[0].Data != nil || all[0].NoDataWhy == "" {
+		t.Fatalf("best effort: %+v", all)
+	}
+	if !strings.Contains(said.String(), "no backup key") || !strings.Contains(said.String(), "not the data") {
+		t.Errorf("it did not say why, or what is lost: %q", said.String())
+	}
+	_ = f
+}
+
+func TestSettleWithNothingTakenIsQuiet(t *testing.T) {
+	_, w := newFake(t)
+	if err := w.settleArmed(context.Background(), "anything"); err != nil {
+		t.Fatal(err)
 	}
 }

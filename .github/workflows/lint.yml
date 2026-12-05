@@ -82,6 +82,25 @@ jobs:
             console/internal/databackup/testdata/e2e/stop-core.sh \
             console/internal/databackup/testdata/e2e/start-core.sh
 
+      - name: Run shellcheck on the rollback rig
+        # The rig's scripts run inside a docker-in-docker container and count
+        # files with `ls | grep` and `ls | wc`, on names the rig itself made:
+        # SC2010 and SC2012 are about names it cannot have. SC2086: the rig
+        # passes lists of services and compose profiles as words on purpose.
+        run: |
+          set -e
+          shellcheck \
+            -x \
+            -P scripts/rollback-rig:shared/lib \
+            -e SC1091,SC2010,SC2012,SC2086 \
+            scripts/rollback-rig/rig.sh \
+            scripts/rollback-rig/images.sh \
+            scripts/rollback-rig/lib.sh \
+            scripts/rollback-rig/dblib.sh \
+            scripts/rollback-rig/chains.sh \
+            scripts/rollback-rig/chains-db.sh \
+            scripts/rollback-rig/chains-real.sh
+
       - name: Upgrade guard regression tests
         run: python3 scripts/test_upgrade_guards.py
 

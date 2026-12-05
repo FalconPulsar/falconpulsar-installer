@@ -127,6 +127,13 @@ type Env struct {
 	// close (docker stop -t 180); StartCore starts it again. nil = real docker.
 	StopCore  func(ctx context.Context) error
 	StartCore func(ctx context.Context) error
+	// ContainerRestarting reports whether Docker is restarting the named
+	// container over and over (it starts, fails and is started again); nil =
+	// real docker. StopContainer and StartContainer stop and start it for a
+	// cold copy; nil = real docker.
+	ContainerRestarting func(ctx context.Context, container string) bool
+	StopContainer       func(ctx context.Context, container string) error
+	StartContainer      func(ctx context.Context, container string) error
 }
 
 // FileOwner is a numeric uid:gid.
@@ -492,7 +499,7 @@ func Backup(ctx context.Context, e Env, outPath string, opts BackupOptions) (man
 // container does not: the folder takes the owner of the data folder it is
 // in, or the container cannot write there. A link is refused: root would
 // change an owner through it.
-func makeStaging(staging, hostDir string) error {
+func makeStaging(staging, hostDir string, owner *FileOwner) error {
 	if err := os.MkdirAll(staging, 0o755); err != nil {
 		return err
 	}
@@ -504,7 +511,11 @@ func makeStaging(staging, hostDir string) error {
 		return fmt.Errorf("%s is not a folder", staging)
 	}
 	if os.Geteuid() == 0 {
-		if uid, gid := ownerOf(hostDir); uid >= 0 {
+		// The stack's owner when the caller knows it (fp rollback under
+		// sudo), else whoever owns the data folder.
+		if owner != nil {
+			_ = os.Lchown(staging, owner.UID, owner.GID)
+		} else if uid, gid := ownerOf(hostDir); uid >= 0 {
 			_ = os.Lchown(staging, uid, gid)
 		}
 	}
@@ -514,24 +525,46 @@ func makeStaging(staging, hostDir string) error {
 func backupTarget(ctx context.Context, e Env, tw *tar.Writer, t target) (string, error) {
 	semantics := "cold-copy"
 	running := e.ContainerRunning(ctx, t.container)
+	if e.ContainerRestarting == nil {
+		e.ContainerRestarting = realContainerRestarting
+	}
+	if e.StopContainer == nil {
+		e.StopContainer = realStopContainer
+	}
+	if e.StartContainer == nil {
+		e.StartContainer = realStartContainer
+	}
+	// A container that keeps failing and being started again (the state an
+	// update that failed leaves a service in) cannot run the snapshot, and
+	// may write between two reads of a cold copy. It is stopped for the copy
+	// and started again afterwards, as it was.
+	stopped := false
+	stopForCopy := func() error {
+		if err := e.StopContainer(ctx, t.container); err != nil {
+			return fmt.Errorf("%s keeps restarting and could not be stopped for a copy: %w", t.container, err)
+		}
+		stopped, running = true, false
+		semantics = "cold-copy (the service kept restarting and was stopped for the copy)"
+		return nil
+	}
+	defer func() {
+		if stopped {
+			_ = e.StartContainer(context.WithoutCancel(ctx), t.container)
+		}
+	}()
+	if running && e.ContainerRestarting(ctx, t.container) {
+		if err := stopForCopy(); err != nil {
+			return semantics, err
+		}
+	}
 
 	staging := filepath.Join(t.hostDir, stagingDirName)
 	if running {
 		semantics = "point-in-time (VACUUM INTO in the owning container)"
-		if err := makeStaging(staging, t.hostDir); err != nil {
+		if err := makeStaging(staging, t.hostDir, e.Owner); err != nil {
 			return semantics, err
 		}
 		defer os.RemoveAll(staging)
-		// Under sudo the directory would be root's, and the snapshot is written
-		// from inside the container, as the service's user, which then could not
-		// write into it: `sudo fp backup` failed on every SQLite store.
-		if os.Geteuid() == 0 {
-			if e.Owner != nil {
-				_ = os.Chown(staging, e.Owner.UID, e.Owner.GID)
-			} else if uid, gid := ownerOf(t.hostDir); uid >= 0 {
-				_ = os.Chown(staging, uid, gid)
-			}
-		}
 	}
 
 	for _, db := range t.dbs {
@@ -544,13 +577,21 @@ func backupTarget(ctx context.Context, e Env, tw *tar.Writer, t target) (string,
 			relDst := stagingDirName + "/" + strings.ReplaceAll(db, "/", "__")
 			hostStaged := filepath.Join(t.hostDir, relDst)
 			_ = os.Remove(hostStaged) // VACUUM INTO refuses to overwrite
-			if err := e.DockerExec(ctx, t.container, t.runner("", db, relDst)); err != nil {
+			err := e.DockerExec(ctx, t.container, t.runner("", db, relDst))
+			if err == nil {
+				if err := addFile(tw, hostStaged, arc); err != nil {
+					return semantics, err
+				}
+				continue
+			}
+			// The exec can fail because the container went down between the
+			// check and the call. Only that case falls through to a cold copy.
+			if !e.ContainerRestarting(ctx, t.container) && e.ContainerRunning(ctx, t.container) {
 				return semantics, fmt.Errorf("snapshot %s: %w", db, err)
 			}
-			if err := addFile(tw, hostStaged, arc); err != nil {
+			if err := stopForCopy(); err != nil {
 				return semantics, err
 			}
-			continue
 		}
 		// Cold: the db plus its WAL/SHM siblings are consistent together.
 		if err := addFile(tw, src, arc); err != nil {
@@ -1108,6 +1149,27 @@ func realContainerRunning(ctx context.Context, container string) bool {
 	cmd := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Running}}", container)
 	out, err := cmd.Output()
 	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+// realContainerRestarting: Docker is between two starts of the container, or
+// has started it again at least once and it is not healthy. A container that
+// was restarted once long ago and runs well is not restarting.
+func realContainerRestarting(ctx context.Context, container string) bool {
+	out, err := exec.CommandContext(ctx, "docker", "inspect", "-f",
+		"{{.State.Restarting}} {{.State.Status}}", container).Output()
+	if err != nil {
+		return false
+	}
+	f := strings.Fields(string(out))
+	return len(f) == 2 && (f[0] == "true" || f[1] == "restarting")
+}
+
+func realStopContainer(ctx context.Context, container string) error {
+	return runDocker(ctx, "stop", "-t", "30", container)
+}
+
+func realStartContainer(ctx context.Context, container string) error {
+	return runDocker(ctx, "start", container)
 }
 
 func fileExists(p string) bool { st, err := os.Stat(p); return err == nil && !st.IsDir() }

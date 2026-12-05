@@ -23,6 +23,8 @@ type moveStack struct {
 	steps              []string
 	copies             databackup.DatabaseCopies
 	copiesErr          error
+	useFilesErr        error
+	usedFiles          []databackup.LegacyStore
 	backupErr          error
 	upErr              error
 	gatewayOK          bool
@@ -62,7 +64,17 @@ func newMoveStack(t *testing.T) *moveStack {
 
 	keep := []any{composeRun, composeImages, localImageRequires, moveBackup, readDatabaseCopies,
 		databaseRunning, waitDatabaseHealthy, waitContainerHealthy, moveNow, gatewayHealthy, inspectRemoteImage}
+	keptUseFiles := useFilesAgain
+	useFilesAgain = func(_ context.Context, _ databackup.Env, found []databackup.LegacyStore, _ databackup.DatabaseCopies) ([]string, error) {
+		s.steps = append(s.steps, "set the database's copy aside")
+		s.usedFiles = found
+		if s.useFilesErr != nil {
+			return nil, s.useFilesErr
+		}
+		return []string{"engine_pre_restore_20261205_100000"}, nil
+	}
 	t.Cleanup(func() {
+		useFilesAgain = keptUseFiles
 		composeRun = keep[0].(func(context.Context, io.Writer, io.Writer, ...string) error)
 		composeImages = keep[1].(func(context.Context) map[string]string)
 		localImageRequires = keep[2].(func(context.Context, string) []string)
@@ -265,7 +277,7 @@ func TestUpdateStopsOnASecondAttempt(t *testing.T) {
 		t.Fatal("the update went ahead over a copy already in the database")
 	}
 	for _, want := range []string{filepath.Join(s.gw, "conversations.db"), filepath.Join(s.eng, "db", "fp-agentics.db"),
-		"No service was changed", "FP_DATABASE_MOVE=use-database"} {
+		"No service was changed", "FP_DATABASE_MOVE=use-database", "FP_DATABASE_MOVE=use-files"} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, errOut)
 		}
@@ -294,6 +306,44 @@ func TestUpdateStopsOnASecondAttempt(t *testing.T) {
 		}
 		if !strings.Contains(out, filepath.Join(s.cop, "command-center.db")) || !strings.Contains(out, "not read") {
 			t.Errorf("out:\n%s", out)
+		}
+	})
+	t.Run("use-files stops the owners, sets the copy aside, and goes on", func(t *testing.T) {
+		s := newMoveStack(t)
+		s.copies = databackup.DatabaseCopies{EngineTables: 3, GatewayFiles: map[string]bool{"conversations.db": true}}
+		t.Setenv("FP_DATABASE_MOVE", "use-files")
+		out, errOut, err := s.apply()
+		if err != nil {
+			t.Fatalf("err=%v steps=%v\n%s", err, s.steps, errOut)
+		}
+		stop, aside, up := s.index("compose stop ai-gateway ai-engine"), s.index("set the database's copy aside"), s.index("compose up -d")
+		if stop == -1 || !(stop < aside && aside < up) {
+			t.Fatalf("order: stop=%d aside=%d up=%d in %v", stop, aside, up, s.steps)
+		}
+		if len(s.usedFiles) != 2 {
+			t.Errorf("files handed over: %+v", s.usedFiles)
+		}
+		for _, want := range []string{"These are read", filepath.Join(s.eng, "db", "fp-agentics.db"),
+			"set aside, not dropped: engine_pre_restore_20261205_100000", "fp cleanup"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("out lacks %q:\n%s", want, out)
+			}
+		}
+	})
+	t.Run("use-files that cannot set the copy aside starts nothing", func(t *testing.T) {
+		s := newMoveStack(t)
+		s.copies = databackup.DatabaseCopies{CopilotTables: 2, GatewayFiles: map[string]bool{}}
+		s.useFilesErr = errors.New("permission denied")
+		t.Setenv("FP_DATABASE_MOVE", "use-files")
+		_, errOut, err := s.apply()
+		if err == nil || s.index("compose up -d") != -1 {
+			t.Fatalf("err=%v steps=%v", err, s.steps)
+		}
+		if !strings.Contains(errOut, "permission denied") || !strings.Contains(errOut, "copilot stopped and were not started again") {
+			t.Errorf("stderr:\n%s", errOut)
+		}
+		if !exists(filepath.Join(s.cop, "command-center.db")) {
+			t.Error("a file was touched")
 		}
 	})
 	t.Run("a database that cannot be asked stops the update", func(t *testing.T) {

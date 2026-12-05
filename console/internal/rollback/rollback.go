@@ -181,10 +181,15 @@ type world struct {
 	markCore      func(e databackup.Env) (string, error)
 	unmarkCore    func(e databackup.Env, marker string)
 	verifyCore    func(ctx context.Context, e databackup.Env, marker string, log io.Writer) error
-	setEnv        func(key, value string) error
-	profiles      func() []string
-	now           func() time.Time
-	sleep         func(context.Context, time.Duration)
+	// restoreDB loads the archive's database dump into the running database
+	// and returns the name the database in place was set aside under.
+	restoreDB func(ctx context.Context, e databackup.Env, archive string) (string, error)
+	// waitDB waits for the database's container to report healthy.
+	waitDB   func(ctx context.Context, within time.Duration) bool
+	setEnv   func(key, value string) error
+	profiles func() []string
+	now      func() time.Time
+	sleep    func(context.Context, time.Duration)
 	// healthDeadline bounds the wait for a stack to come up healthy.
 	healthDeadline time.Duration
 }
@@ -210,6 +215,8 @@ func realWorld(stdout, stderr io.Writer) world {
 		markCore:   databackup.MarkRestoredCore,
 		unmarkCore: databackup.UnmarkRestoredCore,
 		verifyCore: databackup.VerifyCoreReadsRestore,
+		restoreDB:  databackup.RestorePostgres,
+		waitDB:     databackup.WaitPostgresHealthy,
 		setEnv:     actions.SetEnvValue,
 		profiles:   actions.ComposeProfileArgs,
 		now:        time.Now,

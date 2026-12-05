@@ -345,7 +345,6 @@ chain3() {
 
     say "--no-backup: the software can come back, the data needs a choice"
     asfp "sed -i 's/^FP_UPDATE_MODE=.*/FP_UPDATE_MODE=auto/' '$H/.env'"
-    SHA_AUTO=$(stack_shas)
     out=$(fp_new update --apply --no-backup 2>&1); rc=$?
     printf '%s\n' "$out" | sed 's/^/    /' | tail -6
     expect_eq "3.7 fp update --apply --no-backup exits 0" "$rc" 0

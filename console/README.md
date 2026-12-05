@@ -56,6 +56,7 @@ PATH. The install path is wired in `shared/lib/fpcli.sh`.
 | `fp update [--apply\|--json]` | Stack menu → Check for updates | registry digest probe; `--apply` upgrades in place |
 | `fp update mode [manual\|auto]` | — | read/set FP_UPDATE_MODE (tray auto-apply) |
 | `fp rollback [--list\|--forget\|--software-only\|--data <file>\|--point <stamp>]` | — | return the software and the data to the point the last `--apply` took (`internal/rollback`) |
+| `fp cleanup [--apply] [--yes] [--older-than 7d]` | — | lists what earlier operations kept on purpose and nothing removes: a service's SQLite file renamed `.migrated-<time>` after its record moved into the database, `backups/before-database-<time>.tar.gz`, what `fp restore` and `fp rollback` set aside (`*.pre-restore-<time>`, and databases or schemas named `…_pre_restore_<time>`). `--apply` removes those older than `--older-than` (seven days unless said). A renamed file goes only when the database confirms it holds that record and no file of that name is in use again; rollback points are never touched (`fp rollback --forget` owns them); refused while a rollback is unfinished (`internal/cleanup`) |
 | `fp about` / `docs` / `request-feature` | Help menu | |
 | `fp uninstall` | — | On Linux / macOS runs `linux/uninstall.sh` (copied to `$FP_HOME/uninstall.sh` at install). On WSL hands off to the Windows Inno Setup uninstaller (`unins000.exe`) via interop. |
 

@@ -632,6 +632,10 @@ func ApplyUpdates(ctx context.Context, stdout, stderr io.Writer) error {
 			// installers as of alpha.47/48) — keep this path consistent.
 			"FP_FORCE=1",
 			"FP_HOME="+HomeDir(),
+			// fp update --apply has taken its own rollback point (package
+			// rollback) before calling this: the installer must not take a
+			// second one.
+			"FP_SKIP_ROLLBACK_POINT=1",
 		)
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr

@@ -20,6 +20,7 @@ import (
 
 	"github.com/falconpulsar/falconpulsar-installer/console/internal/actions"
 	"github.com/falconpulsar/falconpulsar-installer/console/internal/auth"
+	"github.com/falconpulsar/falconpulsar-installer/console/internal/cleanup"
 	"github.com/falconpulsar/falconpulsar-installer/console/internal/configbackup"
 	"github.com/falconpulsar/falconpulsar-installer/console/internal/databackup"
 	"github.com/falconpulsar/falconpulsar-installer/console/internal/rollback"
@@ -74,6 +75,7 @@ func Root(runTUI func() error) *cobra.Command {
 		cmdRestore(),
 		cmdUpdate(),
 		cmdRollback(),
+		cmdCleanup(),
 		cmdAbout(),
 		cmdDocs(),
 		cmdRequestFeature(),
@@ -1017,8 +1019,8 @@ func cmdUpdate() *cobra.Command {
 // cmdRollback: `fp rollback` returns the software and the data to the point the
 // last `fp update --apply` took. See package rollback for the order it works in.
 func cmdRollback() *cobra.Command {
-	var list, forget, softwareOnly, yes bool
-	var stamp, dataFile string
+	var list, forget, softwareOnly, yes, take, bestEffort, settle, noBackup bool
+	var stamp, dataFile, settleFailed, backupDir string
 	c := &cobra.Command{
 		Use:   "rollback",
 		Short: "Return the software and the data to before the last fp update --apply",
@@ -1042,6 +1044,13 @@ read it. --software-only leaves the data as the newer software left it.`,
 				return rollback.List(os.Stdout, os.Stderr)
 			case forget:
 				return rollback.Forget(ctx, yes, stdinIsTerminal(), os.Stdin, os.Stdout, os.Stderr)
+			case take:
+				return rollback.Take(ctx, rollback.ApplyOptions{
+					FPVersion: Version, NoBackup: noBackup, BackupDir: backupDir,
+					Stdout: os.Stdout, Stderr: os.Stderr,
+				}, bestEffort)
+			case settle || settleFailed != "":
+				return rollback.Settle(ctx, settleFailed, os.Stdout, os.Stderr)
 			}
 			return rollback.Return(ctx, rollback.ReturnOptions{
 				Stamp: stamp, SoftwareOnly: softwareOnly, DataFile: dataFile, Yes: yes,
@@ -1055,6 +1064,53 @@ read it. --software-only leaves the data as the newer software left it.`,
 	c.Flags().StringVar(&dataFile, "data", "", "an fp backup archive to restore instead of the point's own")
 	c.Flags().BoolVar(&softwareOnly, "software-only", false, "return the images and stack files but leave the data as the newer software left it")
 	c.Flags().BoolVar(&yes, "yes", false, "skip the confirmation prompt")
+	// The installer's Upgrade in place changes the stack itself, so it takes
+	// the point and records the outcome through these.
+	c.Flags().BoolVar(&take, "take", false, "take a rollback point now and change nothing else (the installer's upgrade does this)")
+	c.Flags().BoolVar(&bestEffort, "best-effort", false, "with --take: if the data cannot be backed up, take the point without it")
+	c.Flags().BoolVar(&noBackup, "no-backup", false, "with --take: keep the images and stack files but make no data archive")
+	c.Flags().StringVar(&backupDir, "backup-dir", "", "with --take: write the data backup to this directory")
+	c.Flags().BoolVar(&settle, "settle", false, "record that the upgrade a point was taken for has finished (the installer's upgrade does this)")
+	c.Flags().StringVar(&settleFailed, "settle-failed", "", "record that the upgrade a point was taken for failed, with the reason")
+	return c
+}
+
+// cmdCleanup: `fp cleanup` — list, and with --apply remove, what the move into
+// the database, fp restore and fp rollback kept on purpose.
+func cmdCleanup() *cobra.Command {
+	var apply, yes bool
+	var olderThan string
+	c := &cobra.Command{
+		Use:   "cleanup",
+		Short: "List, and with --apply remove, what earlier operations kept",
+		Long: `List what earlier operations kept on purpose and nothing else removes:
+
+  - a service's file after its record moved into the database (*.migrated-*)
+  - the backup the installer made before that move (backups/before-database-*)
+  - what fp restore and fp rollback replaced (*.pre-restore-*)
+  - a database or schema those two set aside (*_pre_restore_*)
+
+Without --apply nothing is removed. A file whose record moved stays unless the
+database confirms it holds that record. Nothing kept more recently than
+--older-than is removed. Rollback points are not touched: fp rollback --forget
+removes those.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+			defer stop()
+			age, err := cleanup.ParseAge(olderThan)
+			if err != nil {
+				return err
+			}
+			return cleanup.Real(actions.HomeDir()).Run(ctx, cleanup.Options{
+				Apply: apply, Yes: yes, Interactive: stdinIsTerminal(), OlderThan: age,
+				Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
+			})
+		},
+	}
+	c.Flags().BoolVar(&apply, "apply", false, "remove what can be removed (default: only list)")
+	c.Flags().BoolVar(&yes, "yes", false, "skip the confirmation prompt")
+	c.Flags().StringVar(&olderThan, "older-than", "7d", "remove only what was kept at least this long ago: 7d, 36h, or 0 for any age")
 	return c
 }
 

@@ -9,8 +9,12 @@
 # rig pointing :latest at another set (see lib.sh, release_set).
 set -euo pipefail
 
-SET_A="core=0.1.4-alpha.151 ui=0.1.4-alpha.316 ai-gateway=0.1.4-alpha.167 ai-engine=0.1.4-alpha.174 copilot=0.1.73"
-SET_B="core=0.1.4-alpha.153 ui=0.1.4-alpha.317 ai-gateway=0.1.4-alpha.168 ai-engine=0.1.4-alpha.175 copilot=0.1.74"
+# Hub keeps only the current and the previous release of each image. Set A is
+# the last release that kept the services' records in SQLite files, set B the
+# first that keeps them in the database. The database image has no version
+# tags; both sets carry :latest.
+SET_A="core=0.1.4-alpha.156 ui=0.1.4-alpha.324 ai-gateway=0.1.4-alpha.183 ai-engine=0.1.4-alpha.188 copilot=0.1.78 mcp=0.1.0 postgres=latest"
+SET_B="core=0.1.4-alpha.157 ui=0.1.4-alpha.325 ai-gateway=0.1.4-alpha.184 ai-engine=0.1.4-alpha.189 copilot=0.1.79 mcp=0.1.1 postgres=latest"
 
 if ! docker inspect rig-registry >/dev/null 2>&1; then
     docker run -d --name rig-registry --restart=always \
