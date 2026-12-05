@@ -498,6 +498,9 @@ _fp_legacy_store_paths() {
     if [ -z "$gw_dir" ] && [ -n "$data_dir" ]; then gw_dir="${data_dir}/../ai-gateway-data"; fi
     if [ -z "$eng_dir" ] && [ -n "$data_dir" ]; then eng_dir="${data_dir}/../ai-engine-data"; fi
     [ -n "$cop_dir" ] || cop_dir="${home}/copilot-data"
+    # Shown to the operator: /stack/data/../ai-gateway-data reads better whole.
+    if [ -d "$gw_dir" ]; then gw_dir="$(cd "$gw_dir" && pwd)"; fi
+    if [ -d "$eng_dir" ]; then eng_dir="$(cd "$eng_dir" && pwd)"; fi
     if [ -n "$gw_dir" ]; then
         for name in ai_config confirm_ids conversations knowledge outside proposals ssr user_memory watches; do
             printf '%s\n' "${gw_dir}/${name}.db"
@@ -559,6 +562,70 @@ fp_backup_before_database_move() {
     _FP_DB_MOVE_BACKUP="$out"
     log_success "backup written: ${out}"
     return 0
+}
+
+# _fp_database_copies: asks the running database which services already have
+# a record in it. Prints "engine|<tables with rows>", "copilot|<tables with
+# rows>" and one "gateway|<file name>" for each file the AI Gateway copied.
+# The rule is each service's own: the Engine and Command Center copy only
+# into a record with no row in it, and the Gateway keeps the names of the
+# files it copied. Fails when the database cannot be asked.
+_fp_database_copies() {
+    docker exec -i falconpulsar-postgres psql -U postgres -d falconpulsar -At -v ON_ERROR_STOP=1 <<'EOF_SQL'
+select 'engine|'||count(*) from pg_tables t where schemaname='engine' and (xpath('//c/text()', query_to_xml(format('select 1 as c from %I.%I limit 1', schemaname, tablename), false, false, '')))[1] is not null;
+select 'copilot|'||count(*) from pg_tables t where schemaname='copilot' and (xpath('//c/text()', query_to_xml(format('select 1 as c from %I.%I limit 1', schemaname, tablename), false, false, '')))[1] is not null;
+select 'gateway|'||x::text from pg_tables t, unnest(xpath('//name/text()', query_to_xml(format('select name from %I.%I', schemaname, tablename), false, false, ''))) x where tablename='fp_imported_files' and schemaname in ('gateway','gateway_history');
+EOF_SQL
+}
+
+# fp_check_second_database_move <home> <compose profile flags>
+# A second attempt: a service's file is there under its own name AND the
+# database already holds that service's record, from an upgrade that failed or
+# was undone. The service would use the record in the database and leave the
+# file alone, so whatever was done with the previous version since then would
+# stay behind without a word. The upgrade stops here, before a service is
+# changed, and names the files. FP_DATABASE_MOVE=use-database goes on.
+# Returns 0 to go on, 1 to stop. Does nothing when the database has no volume
+# yet: nothing can have been copied into it.
+fp_check_second_database_move() {
+    local home="$1" profiles="${2:-}" path copies line found=""
+    _fp_database_move_pending "$home" || return 0
+    docker volume inspect falconpulsar-postgres-data >/dev/null 2>&1 || return 0
+    # The database alone is started, to be asked. The services are untouched.
+    # shellcheck disable=SC2086  # word-splitting of the flag list is intended
+    if ! ( cd "$home" && docker compose $profiles up -d postgres ) >/dev/null 2>&1 \
+       || ! fp_wait_upgrade_container falconpulsar-postgres; then
+        log_error "The database did not start, so the upgrade cannot tell whether it already holds the services' records. No service was changed."
+        return 1
+    fi
+    if ! copies="$(_fp_database_copies 2>/dev/null)"; then
+        log_error "The database could not be asked whether it already holds the services' records. No service was changed."
+        return 1
+    fi
+    while IFS= read -r path; do
+        [ -f "$path" ] || continue
+        case "$path" in
+            */db/fp-agentics.db) line="$(printf '%s\n' "$copies" | sed -n 's/^engine|//p' | head -n1)"
+                if [ "${line:-0}" -gt 0 ] 2>/dev/null; then found="${found}${path}"$'\n'; fi ;;
+            */command-center.db) line="$(printf '%s\n' "$copies" | sed -n 's/^copilot|//p' | head -n1)"
+                if [ "${line:-0}" -gt 0 ] 2>/dev/null; then found="${found}${path}"$'\n'; fi ;;
+            *)  if printf '%s\n' "$copies" | grep -qxF "gateway|${path##*/}"; then found="${found}${path}"$'\n'; fi ;;
+        esac
+    done <<EOF_PATHS
+$(_fp_legacy_store_paths "$home")
+EOF_PATHS
+    [ -n "$found" ] || return 0
+    if [ "${FP_DATABASE_MOVE:-}" = "use-database" ]; then
+        log_warn "FP_DATABASE_MOVE=use-database: the record in the database is used. These files stay where they are and are not read:"
+        printf '%s' "$found" | while IFS= read -r path; do log_warn "  ${path}"; done
+        return 0
+    fi
+    log_error "The database already holds a copy of these records, from an earlier upgrade, and the files are here too:"
+    printf '%s' "$found" | while IFS= read -r path; do log_error "  ${path}"; done
+    log_error "The services would use the copy in the database and leave these files alone: anything done with the previous version since that upgrade would stay behind."
+    log_error "No service was changed. To go on with the copy in the database, run the upgrade again with FP_DATABASE_MOVE=use-database."
+    log_error "This installer does not replace the copy in the database with the files."
+    return 1
 }
 
 # fp_restore_legacy_store_files <home> <since>
@@ -978,6 +1045,12 @@ _fp_upgrade_fastpath_run() {
     fi
     log_step "Upgrade in place: checking Core storage compatibility"
     fp_core_upgrade_preflight "$home" || return 2
+    # A second attempt is stopped here: the stack files and images are
+    # refreshed, no service is changed yet.
+    # shellcheck disable=SC2086
+    if [ "$db_move_pending" = "1" ]; then
+        fp_check_second_database_move "$home" "$_fp_profiles" || return 2
+    fi
     log_step "Upgrade in place: recreating containers"
     # From here a service may copy its files into the database and rename
     # them: remember the time, to put back the ones renamed after it.

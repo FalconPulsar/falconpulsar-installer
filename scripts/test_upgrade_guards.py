@@ -162,6 +162,68 @@ class UpgradeGuards(unittest.TestCase):
             quiet = self.shell(self.LOGS + f'_FP_DB_MOVE_SINCE=""; fp_database_move_failed "{home}"')
             self.assertEqual((quiet.returncode, quiet.stderr), (0, ''))
 
+    DOCKER = ('docker() { case "$1" in volume) return "${VOL:-0}";; compose) echo up >> "$CALLS"; return 0;;\n'
+              '  exec) cat >/dev/null; printf "%s\\n" "$COPIES"; return "${EXEC:-0}";; *) echo "running healthy";; esac; }\n'
+              'log_error() { echo "$*" >&2; }\n')
+
+    def second(self, home, copies, env=''):
+        calls = Path(home).parent / 'calls'
+        calls.write_text('')
+        result = self.shell(self.LOGS + self.DOCKER + f'CALLS="{calls}"; COPIES="{copies}"; {env}\n'
+                            f'fp_check_second_database_move "{home}" ""; echo "rc:$?"')
+        return result, calls.read_text()
+
+    def test_a_second_attempt_stops_and_names_the_files_the_database_already_holds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=('ai-gateway-data/conversations.db', 'ai-gateway-data/ssr.db',
+                                          'ai-engine-data/db/fp-agentics.db', 'copilot-data/command-center.db'))
+            result, _ = self.second(home, 'engine|27\ncopilot|0\ngateway|conversations.db\ngateway|ai_config.db')
+            self.assertIn('rc:1', result.stdout)
+            self.assertIn('No service was changed', result.stderr)
+            self.assertIn('FP_DATABASE_MOVE=use-database', result.stderr)
+            named = [line.strip() for line in result.stderr.splitlines() if line.startswith('  ')]
+            self.assertEqual(named, [f'{home}/ai-gateway-data/conversations.db', f'{home}/ai-engine-data/db/fp-agentics.db'])
+
+    def test_a_second_attempt_goes_on_when_the_operator_chose_the_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp)
+            result, _ = self.second(home, 'engine|27\ncopilot|7\ngateway|conversations.db', 'FP_DATABASE_MOVE=use-database')
+            self.assertIn('rc:0', result.stdout)
+            self.assertIn('are not read', result.stderr)
+            self.assertIn(f'{home}/copilot-data/command-center.db', result.stderr)
+
+    def test_a_first_attempt_is_not_stopped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp)
+            # The database is there and empty: the installer added it before the services moved.
+            result, calls = self.second(home, 'engine|0\ncopilot|0')
+            self.assertEqual((result.stdout.strip(), result.stderr), ('rc:0', ''))
+            self.assertEqual(calls, 'up\n')
+            # No volume: the database is not started to be asked.
+            result, calls = self.second(home, 'engine|9', 'VOL=1')
+            self.assertEqual((result.stdout.strip(), calls), ('rc:0', ''))
+        with tempfile.TemporaryDirectory() as tmp:   # nothing left to move
+            home = self.stack(tmp, files=('ai-gateway-data/ssr.db.migrated-20261204T124033Z',))
+            result, calls = self.second(home, 'engine|9\ngateway|ssr.db')
+            self.assertEqual((result.stdout.strip(), calls), ('rc:0', ''))
+
+    def test_a_database_that_cannot_be_asked_stops_the_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp)
+            result, _ = self.second(home, '', 'EXEC=2')
+            self.assertIn('rc:1', result.stdout)
+            self.assertIn('could not be asked', result.stderr)
+
+    def test_the_upgrade_runs_the_three_steps_in_their_places(self):
+        body = EXISTING.read_text().split('_fp_upgrade_fastpath_run() {', 1)[1]
+        order = [body.index(mark) for mark in (
+            'fp_backup_before_database_move "$home" || return 2',       # before anything is changed
+            'cp "${shared_dir}/compose.yml" "${home}/compose.yml"',
+            'fp_check_second_database_move "$home" "$_fp_profiles" || return 2',
+            '_FP_DB_MOVE_SINCE="$(date -u +%Y%m%dT%H%M%SZ)"',
+            'docker compose $_fp_profiles up -d ) || return 2')]        # the services start
+        self.assertEqual(order, sorted(order))
+
     def test_published_bundles_include_the_complete_checker(self):
         guard = CHECK.read_text()
         for platform in ['linux', 'macos']:
