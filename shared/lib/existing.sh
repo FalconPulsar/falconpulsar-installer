@@ -522,6 +522,35 @@ EOF_PATHS
     return 1
 }
 
+# _fp_as_stack_owner <home> <command…>
+#   Runs the command as the account that owns the stack when the upgrade is
+#   elevated, and as it is otherwise. The backup has each service write a
+#   snapshot into its own data folder; a folder root made there is one the
+#   service, which is not root, cannot write into (Linux; a first upgrade
+#   to the database failed on exactly that). Sets _FP_STACK_OWNER to the
+#   account, or to "" when the command ran as the caller.
+_fp_as_stack_owner() {
+    local home="$1" owner="" ohome=""
+    shift
+    _FP_STACK_OWNER=""
+    if [ "$(id -u)" = "0" ]; then
+        owner=$(stat -c '%U' "${home}/compose.yml" 2>/dev/null || stat -f '%Su' "${home}/compose.yml" 2>/dev/null || echo "")
+    fi
+    case "$owner" in
+        ""|root|UNKNOWN) "$@"; return ;;
+    esac
+    ohome=$(getent passwd "$owner" 2>/dev/null | cut -d: -f6 || true)
+    if command -v runuser >/dev/null 2>&1; then
+        _FP_STACK_OWNER="$owner"
+        runuser -u "$owner" -- env HOME="${ohome:-$home}" "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        _FP_STACK_OWNER="$owner"
+        sudo -n -H -u "$owner" -- "$@"
+    else
+        "$@"
+    fi
+}
+
 # fp_backup_before_database_move <home>
 # Before the services' first start with the database: one archive of their
 # records and the stack's settings, made by the installed fp while the stack
@@ -552,8 +581,20 @@ fp_backup_before_database_move() {
         log_error "${home}/backups is not a folder. Nothing was changed."
         return 1
     fi
+    owner=$(stat -c '%U:%G' "${home}/compose.yml" 2>/dev/null || stat -f '%Su:%Sg' "${home}/compose.yml" 2>/dev/null || echo "")
+    # The stack's owner writes the backup, so the folder is theirs first.
+    if [ -n "$owner" ]; then chown -h "$owner" "${home}/backups" 2>/dev/null || true; fi
     out="${home}/backups/before-database-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
-    if ! FP_HOME="$home" "$fp_bin" backup --skip-core "$out" </dev/null || [ ! -s "$out" ]; then
+    local made=0
+    if _fp_as_stack_owner "$home" env FP_HOME="$home" "$fp_bin" backup --skip-core "$out" </dev/null && [ -s "$out" ]; then
+        made=1
+    elif [ -n "${_FP_STACK_OWNER:-}" ]; then
+        # The owner may have no access to Docker (a stack run by root alone).
+        log_warn "the backup could not be made as ${_FP_STACK_OWNER}; trying as $(id -un)"
+        rm -f "$out" 2>/dev/null || true
+        if FP_HOME="$home" "$fp_bin" backup --skip-core "$out" </dev/null && [ -s "$out" ]; then made=1; fi
+    fi
+    if [ "$made" != "1" ]; then
         rm -f "$out" 2>/dev/null || true
         log_error "The backup before the move into the database failed (see above). Nothing was changed."
         log_error "The services must be running for it: check with ${fp_bin} status, then run the upgrade again."
@@ -562,8 +603,7 @@ fp_backup_before_database_move() {
     fi
     # The archive holds .env: readable by the stack's owner only.
     chmod 0600 "$out" 2>/dev/null || true
-    owner=$(stat -c '%U:%G' "${home}/compose.yml" 2>/dev/null || stat -f '%Su:%Sg' "${home}/compose.yml" 2>/dev/null || echo "")
-    if [ -n "$owner" ]; then chown -h "$owner" "${home}/backups" "$out" 2>/dev/null || true; fi
+    if [ -n "$owner" ]; then chown -h "$owner" "$out" 2>/dev/null || true; fi
     _FP_DB_MOVE_BACKUP="$out"
     log_success "backup written: ${out}"
     return 0
