@@ -242,7 +242,6 @@ jobs:
           set -euo pipefail
           FPUID=$(id -u falconpulsar)
           asfp() { sudo -u falconpulsar -H XDG_RUNTIME_DIR="/run/user/$FPUID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$FPUID/bus" "$@"; }
-          ls -la "/run/user/$FPUID/" || true
           unit=$(sudo find /home /opt -maxdepth 6 -name falconpulsar.service -path '*systemd/user*' | head -1)
           [ -n "$unit" ] || { echo "ERROR: no systemd user unit was installed"; exit 1; }
           echo "unit: $unit"
@@ -278,7 +277,14 @@ jobs:
           echo "systemd mode: unit enabled, lingering on, stop and start work, Core and the AI Gateway answer"
 
           # A rollback that did not finish must keep the unit from starting the stack.
+          # The installer downloads the released fp: until a release carries
+          # fp rollback, the installed fp does not know the guard, and this
+          # part is passed over (and says so).
           home=$(dirname "$(sudo find /home /opt -maxdepth 4 -name .env -path '*falconpulsar*' | head -1)")
+          if ! sudo -u falconpulsar "$home/bin/fp" rollback --help 2>/dev/null | grep -q -- '--take'; then
+            echo "the installed fp is from before fp rollback: the unfinished-rollback check is passed over"
+            exit 0
+          fi
           asfp systemctl --user stop falconpulsar.service
           sudo -u falconpulsar mkdir -p "$home/rollback"
           sudo -u falconpulsar touch "$home/rollback/IN_PROGRESS"

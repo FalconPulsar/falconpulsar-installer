@@ -29,7 +29,15 @@ import glob, os, re, sqlite3, sys
 home, which = sys.argv[1], sys.argv[2]
 stores = {"gateway": "ai-gateway-data/*.db*", "engine": "ai-engine-data/db/*.db*", "copilot": "copilot-data/*.db*"}
 for service, pattern in stores.items():
-    for path in sorted(glob.glob(os.path.join(home, pattern))):
+    paths = sorted(glob.glob(os.path.join(home, pattern)))
+    if which == "migrated":
+        # A second move renames the file again: only the newest of each is the one last copied.
+        newest = {}
+        for path in paths:
+            if ".migrated-" in os.path.basename(path) and not re.search(r"-(wal|shm|journal)$", path):
+                newest[re.sub(r"\.migrated-\d{8}T\d{6}Z$", "", path)] = path
+        paths = sorted(newest.values())
+    for path in paths:
         name = os.path.basename(path)
         if re.search(r"-(wal|shm|journal)$", name) or ".pre-restore-" in name or "fpconfig-snapshot" in name:
             continue
@@ -240,9 +248,14 @@ def read(p):
         if n.isdigit(): d[(s, b, t)] = int(n)
     return d
 a, b = read(sys.argv[1]), read(sys.argv[2])
-lost = [f"{k}: before {v}, now {b.get(k)}" for k, v in sorted(a.items()) if b.get(k, -1) < v]
+# The Engine deletes its oldest runs as it works (its retention sweep), so
+# that table may be shorter by the time it is counted again.
+swept = {("engine", "fp-agentics.db", "runs")}
+lost = [f"{k}: before {v}, now {b.get(k)}" for k, v in sorted(a.items()) if b.get(k, -1) < v and k not in swept]
 print(f"tables before {len(a)}, now {len(b)}; rows before {sum(a.values())}, now {sum(b.values())}")
 for l in lost: print("  LOST " + l)
+for k in sorted(swept):
+    if b.get(k, -1) < a.get(k, 0): print(f"  NOTE {k}: before {a[k]}, now {b.get(k)} (the Engine's own retention sweep)")
 print(f"RESULT lost={len(lost)}")
 PY
 )
