@@ -250,20 +250,29 @@ jobs:
           loginctl show-user falconpulsar --property=Linger | grep -qx 'Linger=yes' \
             || { echo "ERROR: lingering is not enabled, so the unit would not start at boot"; exit 1; }
           running() { sudo docker ps --format '{{.Names}}' | grep -c '^falconpulsar-' || true; }
+          # One unit command; when it fails, say what the unit itself said.
+          unitctl() {
+            asfp systemctl --user "$1" falconpulsar.service && return 0
+            echo "ERROR: systemctl --user $1 falconpulsar.service failed"
+            asfp systemctl --user status falconpulsar.service --no-pager || true
+            asfp journalctl --user -u falconpulsar.service --no-pager | tail -60 || true
+            sudo docker ps -a || true
+            return 1
+          }
           echo "containers after the install: $(running)"
           [ "$(running)" -ge 6 ] || { echo "ERROR: the install left fewer than six containers running"; sudo docker ps -a; exit 1; }
 
           # start: the unit takes over a stack that already runs (fp start is idempotent).
-          asfp systemctl --user start falconpulsar.service
+          unitctl start
           [ "$(asfp systemctl --user is-active falconpulsar.service)" = active ] \
             || { echo "ERROR: the unit is not active after start"; asfp systemctl --user status falconpulsar.service || true; exit 1; }
 
           # stop: every container of the stack stops, the database included.
-          asfp systemctl --user stop falconpulsar.service
+          unitctl stop
           [ "$(running)" -eq 0 ] || { echo "ERROR: containers still run after stop"; sudo docker ps; exit 1; }
 
           # start again: the whole stack returns and answers.
-          asfp systemctl --user start falconpulsar.service
+          unitctl start
           for name in falconpulsar-core falconpulsar-postgres falconpulsar-ai-gateway falconpulsar-ai-engine falconpulsar-ui falconpulsar-mcp; do
             sudo docker ps --format '{{.Names}}' | grep -qx "$name" \
               || { echo "ERROR: $name is not running after systemctl start"; sudo docker ps -a; asfp journalctl --user -u falconpulsar.service --no-pager | tail -40 || true; exit 1; }
