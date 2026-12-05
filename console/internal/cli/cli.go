@@ -604,17 +604,42 @@ func cmdRestore() *cobra.Command {
 			if len(only) > 0 {
 				services = only
 			}
-			restoringCore := false
+			restoringCore, restoringDB := false, false
 			for _, s := range services {
 				if s == "core" {
 					restoringCore = true
 				}
+				if s == "postgres" {
+					restoringDB = true
+				}
+			}
+			// Refused before anything is stopped: the database's part of the
+			// archive has nowhere to go on a stack that does not run one.
+			if restoringDB && !env.PostgresEnabled {
+				return fmt.Errorf("this backup holds the database, but this stack does not run one: " +
+					"run fp update --apply with a current installer, " +
+					"or leave it out with --only (for example --only core,gateway,engine,copilot,config)")
 			}
 			olderCore := restoringCore && man.CoreFromOlderBackup()
 			leaseCore := restoringCore && man.Core != nil && man.Core.Mode == databackup.CoreLease
 
 			fmt.Printf("Backup from %s (fp %s, host %s)\n", man.CreatedAt, man.FPVersion, man.Host)
 			fmt.Printf("Will restore: %s\n", strings.Join(services, ", "))
+			// Command Center's record is in the database since it moved off
+			// SQLite: restoring its folder alone brings back no room or message.
+			if len(only) > 0 && !restoringDB {
+				wantsCopilot, archiveHasDB := false, false
+				for _, s := range only {
+					wantsCopilot = wantsCopilot || s == "copilot"
+				}
+				for _, s := range man.Services {
+					archiveHasDB = archiveHasDB || s == "postgres"
+				}
+				if wantsCopilot && archiveHasDB {
+					fmt.Printf("%s Command Center's rooms and messages are in the database, which --only leaves out.\n", colorText("⚠", colorYellow))
+					fmt.Println("  Add postgres to --only to restore them (that restores the whole database).")
+				}
+			}
 			if restoringCore && man.Core != nil {
 				fmt.Printf("Core in this archive: %s\n", man.Core.Semantics())
 			}
@@ -651,6 +676,60 @@ func cmdRestore() *cobra.Command {
 			})
 			if err != nil {
 				return fmt.Errorf("restore: %w (already-replaced items are set aside as *.pre-restore-*)", err)
+			}
+			// The database is restored through its own server: only it is
+			// started, the services that use it stay stopped. After the files,
+			// so it starts with the restored .env.
+			if restoringDB {
+				fmt.Println("Restoring the database …")
+				if err := actions.Compose(ctx, os.Stdout, os.Stderr, "up", "-d", "--no-deps", "postgres"); err != nil {
+					return fmt.Errorf("starting the database for the restore: %w (already-replaced items are set aside as *.pre-restore-*)", err)
+				}
+				if !databackup.WaitPostgresHealthy(ctx, 5*time.Minute) {
+					return fmt.Errorf("the database did not become healthy, so it was not restored; check: docker logs falconpulsar-postgres (already-replaced items are set aside as *.pre-restore-*)")
+				}
+				aside, err := databackup.RestorePostgres(ctx, env, args[0])
+				if err != nil {
+					return fmt.Errorf("restore of the database: %w (already-replaced items are set aside as *.pre-restore-*)", err)
+				}
+				if aside != "" {
+					asides = append(asides, aside)
+				}
+			}
+			// An archive from before the AI Engine and Command Center moved
+			// their records to the database puts them back as SQLite files.
+			// Those services read such a file only into an EMPTY record, so
+			// the schema each has now is set aside (renamed, never dropped).
+			// Not when the archive's own database dump was just restored:
+			// that dump is then the record.
+			if !restoringDB {
+				restored := map[string]bool{}
+				if len(only) == 0 {
+					for _, s := range man.Services {
+						restored[s] = true
+					}
+				}
+				for _, s := range only {
+					restored[s] = true
+				}
+				if legacy := databackup.LegacyRecordsRestored(env, restored); len(legacy) > 0 {
+					fmt.Println("Making room in the database for the restored records …")
+					if err := actions.Compose(ctx, os.Stdout, os.Stderr, "up", "-d", "--no-deps", "postgres"); err != nil {
+						return fmt.Errorf("starting the database: %w (already-replaced items are set aside as *.pre-restore-*)", err)
+					}
+					if !databackup.WaitPostgresHealthy(ctx, 5*time.Minute) {
+						return fmt.Errorf("the database did not become healthy, so the restored records of %s would not be read; check: docker logs falconpulsar-postgres (already-replaced items are set aside as *.pre-restore-*)", strings.Join(legacy, ", "))
+					}
+					for _, schema := range legacy {
+						aside, err := databackup.SetServiceSchemaAside(ctx, env, schema)
+						if err != nil {
+							return fmt.Errorf("making room for the restored record of %s: %w (already-replaced items are set aside as *.pre-restore-*)", schema, err)
+						}
+						if aside != "" {
+							asides = append(asides, "schema "+aside+" in database falconpulsar (in falconpulsar-postgres)")
+						}
+					}
+				}
 			}
 			asideNote := "Set aside (delete when satisfied):"
 			if olderCore {
@@ -710,7 +789,7 @@ func cmdRestore() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().StringSliceVar(&only, "only", nil, "restore only these services (gateway, engine, copilot, core, config)")
+	c.Flags().StringSliceVar(&only, "only", nil, "restore only these services (gateway, engine, copilot, postgres, core, config)")
 	c.Flags().BoolVar(&yes, "yes", false, "skip the confirmation prompt")
 	return c
 }
@@ -866,6 +945,9 @@ func cmdUpdate() *cobra.Command {
 					if comp.Error != "" {
 						fmt.Printf("       %s\n", truncate(comp.Error, 120))
 					}
+				case len(comp.NeedsInstaller) > 0:
+					fmt.Printf("  %s  %-18s update available, but it needs a newer installer (%s)\n",
+						colorText("!", colorYellow), comp.Name, strings.Join(comp.NeedsInstaller, ", "))
 				case comp.UpdateAvailable:
 					fmt.Printf("  %s  %-18s update available\n",
 						colorText("↑", colorGreen), comp.Name)
@@ -904,6 +986,9 @@ func cmdUpdate() *cobra.Command {
 			case res.AnyError:
 				fmt.Println("One or more registry probes failed. Check connectivity / credentials.")
 				os.Exit(2)
+			case res.InstallerTooOld:
+				fmt.Println("An update is available, but it needs a newer installer than the one on this machine.")
+				fmt.Printf("Update the installer first: %s\n", res.InstallerReleaseURL)
 			case res.Any:
 				fmt.Println("Run `fp update --apply` to install the update.")
 			case res.HostAny:

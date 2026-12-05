@@ -513,6 +513,15 @@ enum ConfigBackup {
     /// names and paths pass through verbatim — and returns its status plus
     /// combined stdout+stderr.
     private static func docker(_ args: [String]) -> (status: Int32, output: String) {
+        return dockerIO(args)
+    }
+
+    /// `docker <args>` with a file fed to its standard input and/or its
+    /// standard output written to a file, byte for byte (a database dump is
+    /// binary: it must never pass through a String). `output` is then what
+    /// the command wrote to standard error.
+    private static func dockerIO(_ args: [String], stdinPath: String? = nil,
+                                 stdoutPath: String? = nil) -> (status: Int32, output: String) {
         // Same resolution order as AppDelegate.dockerPath() and the Go side; a
         // menu-bar app inherits launchd's PATH, which has none of these on it.
         var launchPath = "/usr/bin/env"
@@ -531,6 +540,19 @@ enum ConfigBackup {
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = pipe
+        if let stdoutPath = stdoutPath {
+            FileManager.default.createFile(atPath: stdoutPath, contents: nil)
+            guard let out = FileHandle(forWritingAtPath: stdoutPath) else {
+                return (-1, "could not write \(stdoutPath)")
+            }
+            task.standardOutput = out
+        }
+        if let stdinPath = stdinPath {
+            guard let input = FileHandle(forReadingAtPath: stdinPath) else {
+                return (-1, "could not read \(stdinPath)")
+            }
+            task.standardInput = input
+        }
         task.executableURL = URL(fileURLWithPath: launchPath)
         task.arguments = argv
         var env = ProcessInfo.processInfo.environment
@@ -546,6 +568,183 @@ enum ConfigBackup {
         let out = pipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
         return (task.terminationStatus, String(data: out, encoding: .utf8) ?? "")
+    }
+
+    // MARK: - The services' records in the database
+    //
+    // The AI Engine and Command Center keep their records in the stack's
+    // database, each in a schema of its own name. A configuration backup
+    // carries one dump of those schemas, whole. Mirrors
+    // console/internal/databackup/schemas.go: an archive written by one
+    // implementation must import in the others.
+
+    /// The dump's archive entry. manifest.database_schemas names what is in it.
+    static let schemasEntry = "files/postgres-schemas.dump"
+    private static let postgresContainer = "falconpulsar-postgres"
+    private static let postgresDB = "falconpulsar"
+
+    struct ServiceSchema {
+        let schema: String        // also the login that owns it
+        let container: String
+        /// The SQLite files (archive entries) that held this record before
+        /// it moved to the database.
+        let legacyStores: [String]
+    }
+
+    /// A schema with no tables is never dumped. The AI Gateway's second
+    /// schema, gateway_history (conversations, what it remembers about each
+    /// person, proposals), is deliberately not here: it is history, and
+    /// restoring a configuration must leave it alone.
+    static let serviceSchemas: [ServiceSchema] = [
+        ServiceSchema(schema: "gateway", container: "falconpulsar-ai-gateway",
+                      legacyStores: ["files/ai_config.db", "files/ssr.db", "files/knowledge.db", "files/watches.db"]),
+        ServiceSchema(schema: "engine", container: "falconpulsar-ai-engine", legacyStores: ["files/db_fp-agentics.db"]),
+        ServiceSchema(schema: "copilot", container: "falconpulsar-copilot", legacyStores: ["files/command-center.db"]),
+    ]
+
+    /// What the last import renamed out of the way in the database (never
+    /// dropped), for the caller to tell the operator.
+    static var lastImportSetAside: [String] = []
+
+    /// One statement (or several, as one transaction) as the database's
+    /// administrator, on the socket inside the container.
+    private static func psql(_ statement: String) -> (ok: Bool, out: String) {
+        let run = docker(["exec", postgresContainer, "psql", "-X", "-q", "-At",
+                          "-v", "ON_ERROR_STOP=1", "-d", postgresDB, "-c", statement])
+        return (run.status == 0, run.output.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Dumps every service schema that holds a table into `path` and names
+    /// them. An empty list means there was nothing to dump (no file is left).
+    static func dumpServiceSchemas(to path: String) throws -> [String] {
+        guard containerRunning(postgresContainer) else {
+            throw BackupError.apiError("\(postgresContainer) is not running, so the records the AI Engine and Command Center keep in it cannot be exported")
+        }
+        var schemas: [String] = []
+        for s in serviceSchemas {
+            let n = psql("SELECT count(*) FROM pg_tables WHERE schemaname = '\(s.schema)'")
+            guard n.ok else { throw BackupError.apiError(n.out) }
+            if !n.out.isEmpty && n.out != "0" { schemas.append(s.schema) }
+        }
+        if schemas.isEmpty { return [] }
+        let run = dockerIO(["exec", postgresContainer, "pg_dump", "--format=custom", "--dbname=\(postgresDB)",
+                             "--exclude-table-data=engine.catalog_*"]
+                           + schemas.map { "--schema=\($0)" }, stdoutPath: path)
+        guard run.status == 0 else {
+            try? FileManager.default.removeItem(atPath: path)
+            throw BackupError.apiError("dump: " + run.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return schemas
+    }
+
+    /// Renames a service's schema out of the way and puts an empty one, owned
+    /// by the same login, in its place. Returns the new name of what was set
+    /// aside, or nil when the schema held no table (it is left as it is).
+    static func setServiceSchemaAside(_ schema: String) throws -> String? {
+        guard serviceSchemas.contains(where: { $0.schema == schema }) else {
+            throw BackupError.apiError("\"\(schema)\" is not a service schema")
+        }
+        let exists = psql("SELECT 1 FROM pg_namespace WHERE nspname = '\(schema)'")
+        guard exists.ok else { throw BackupError.apiError(exists.out) }
+        if exists.out != "1" {
+            let made = psql("CREATE SCHEMA \(schema) AUTHORIZATION \(schema)")
+            guard made.ok else { throw BackupError.apiError(made.out) }
+            return nil
+        }
+        let n = psql("SELECT count(*) FROM pg_tables WHERE schemaname = '\(schema)'")
+        guard n.ok else { throw BackupError.apiError(n.out) }
+        if n.out.isEmpty || n.out == "0" { return nil }
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        df.timeZone = TimeZone(identifier: "UTC")
+        df.locale = Locale(identifier: "en_US_POSIX")
+        let base = "\(schema)_pre_restore_\(df.string(from: Date()))"
+        var aside = base
+        var i = 2
+        while true {
+            let taken = psql("SELECT 1 FROM pg_namespace WHERE nspname = '\(aside)'")
+            guard taken.ok else { throw BackupError.apiError(taken.out) }
+            if taken.out != "1" { break }
+            if i > 100 { throw BackupError.apiError("no free name to set schema \(schema) aside") }
+            aside = "\(base)_\(i)"
+            i += 1
+        }
+        // One statement text, so one transaction: the name is never without a schema.
+        let moved = psql("ALTER SCHEMA \(schema) RENAME TO \(aside); CREATE SCHEMA \(schema) AUTHORIZATION \(schema)")
+        guard moved.ok else { throw BackupError.apiError("setting schema \(schema) aside: \(moved.out)") }
+        return aside
+    }
+
+    /// Loads the named schemas from a dump. Each schema in place is set aside
+    /// first; only objects inside the named schemas are taken from the dump,
+    /// in one transaction. If the load fails the new schemas are dropped and
+    /// the ones set aside get their names back. Returns what was set aside.
+    static func restoreServiceSchemas(from dumpPath: String, schemas: [String]) throws -> [String] {
+        var asides: [String: String] = [:]
+        func undo() {
+            for s in schemas {
+                var stmt = "DROP SCHEMA IF EXISTS \(s) CASCADE"
+                if let a = asides[s] {
+                    stmt += "; ALTER SCHEMA \(a) RENAME TO \(s)"
+                } else {
+                    stmt += "; CREATE SCHEMA \(s) AUTHORIZATION \(s)"
+                }
+                _ = psql(stmt)
+            }
+        }
+        for s in schemas {
+            do {
+                if let a = try setServiceSchemaAside(s) { asides[s] = a }
+            } catch {
+                undo()
+                throw error
+            }
+        }
+        let run = dockerIO(["exec", "-i", postgresContainer, "pg_restore", "--exit-on-error",
+                            "--single-transaction", "--dbname=\(postgresDB)"]
+                           + schemas.map { "--schema=\($0)" }, stdinPath: dumpPath)
+        guard run.status == 0 else {
+            undo()
+            throw BackupError.apiError("loading the records failed; the previous ones are back in place: "
+                + run.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return schemas.compactMap { s in
+            asides[s].map { "schema \($0) in database \(postgresDB) (in \(postgresContainer))" }
+        }
+    }
+
+    /// Reads what an archive asks of the database: the schemas its dump holds
+    /// (restore), and the services whose record it carries as a SQLite file
+    /// with no dump for them (legacy). Names come from the archive and are
+    /// checked against the ones this app knows.
+    static func databaseWork(in workDir: String) throws -> (restore: [String], legacy: [String]) {
+        let fm = FileManager.default
+        var restore: [String] = []
+        if fm.fileExists(atPath: "\(workDir)/\(schemasEntry)") {
+            var names: [Any] = []
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: "\(workDir)/manifest.json")),
+               let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let declared = manifest["database_schemas"] as? [Any] {
+                names = declared
+            }
+            for value in names {
+                guard let name = value as? String,
+                      serviceSchemas.contains(where: { $0.schema == name }) else {
+                    throw BackupError.apiError("the backup names a database schema this app does not restore")
+                }
+                restore.append(name)
+            }
+            if restore.isEmpty {
+                throw BackupError.apiError("the backup holds a database dump but its manifest does not say which schemas are in it")
+            }
+        }
+        var legacy: [String] = []
+        for s in serviceSchemas where !restore.contains(s.schema) {
+            if s.legacyStores.contains(where: { fm.fileExists(atPath: "\(workDir)/\($0)") }) {
+                legacy.append(s.schema)
+            }
+        }
+        return (restore, legacy)
     }
 
     // MARK: - Export
@@ -602,6 +801,17 @@ enum ConfigBackup {
                 // the backup. Record it so the archive cannot pass for complete.
                 problems.append("\(store.rel): \(why)")
             }
+        }
+
+        // The records the AI Engine and Command Center keep in the stack's
+        // database: one dump of their schemas, taken by the database itself
+        // as one snapshot. A database that is not running is a hole in the
+        // backup, said like any other.
+        var capturedSchemas: [String] = []
+        do {
+            capturedSchemas = try Self.dumpServiceSchemas(to: "\(workDir)/\(Self.schemasEntry)")
+        } catch {
+            problems.append("database: \(error.localizedDescription)")
         }
 
         // API harvest. The list mirrors backup.go in console/. Each section
@@ -678,6 +888,7 @@ enum ConfigBackup {
             "source_platform": "macOS",
             "sections": capturedSections,
             "config_stores": capturedStores,
+            "database_schemas": capturedSchemas,
             "bundle": bundleCaptured,
             "incomplete": !problems.isEmpty,
             "errors": problems
@@ -721,6 +932,14 @@ enum ConfigBackup {
         try unzipArchive(at: tmpZip, to: workDir)
         defer { try? fm.removeItem(atPath: workDir) }
 
+        // What this archive asks of the database, decided before anything is
+        // changed: a dump to load must have a database to load it into.
+        lastImportSetAside = []
+        let dbWork = try Self.databaseWork(in: workDir)
+        if !dbWork.restore.isEmpty && !Self.containerRunning(Self.postgresContainer) {
+            throw BackupError.apiError("This backup holds records the AI Engine or Command Center keep in the database, but the database is not running. Start the stack and import again. Nothing was changed.")
+        }
+
         // Restore config files
         let filesDir = "\(workDir)/files"
         if fm.fileExists(atPath: filesDir) {
@@ -730,7 +949,7 @@ enum ConfigBackup {
             // verbatim repoints core's bind mount at a path that doesn't exist
             // here -> Docker mounts an empty dir -> core crash-loops on first
             // run. Capture BEFORE the backup's .env overwrites the current one.
-            var preservedEnv = Self.readEnvValues(keys: Self.machineSpecificEnvKeys)
+            var preservedEnv = Self.readEnvValues(keys: Self.machineSpecificEnvKeys + Self.keepIfMissingEnvKeys)
             // Capture target destinations before the source .env is extracted,
             // including defaults that the target has not written explicitly.
             let dirs = Self.stackDirs()
@@ -776,6 +995,39 @@ enum ConfigBackup {
                 try fm.copyItem(atPath: src, toPath: dst)
                 for sidecar in ["\(dst)-wal", "\(dst)-shm"] {
                     try? fm.removeItem(atPath: sidecar)
+                }
+            }
+            // The records in the database. The services that own them are
+            // stopped for it (one that kept running would go on with what it
+            // holds in memory and write into the new record) and started
+            // again afterwards. An archive from before the move carries a
+            // SQLite file and no dump: the schema is then set aside, empty,
+            // so the service copies the restored file in on its next start.
+            if !dbWork.restore.isEmpty || !dbWork.legacy.isEmpty {
+                if !Self.containerRunning(Self.postgresContainer) {
+                    // Only reachable with legacy stores alone.
+                    NSLog("FalconPulsar: the database is not running; the records it holds for \(dbWork.legacy.joined(separator: ", ")) were left in place and the restored SQLite files will NOT be read")
+                    Self.lastImportErrorCount += 1
+                } else {
+                    let wanted = dbWork.restore + dbWork.legacy
+                    let containers = Self.serviceSchemas.filter { wanted.contains($0.schema) }
+                        .map { $0.container }.filter { Self.containerRunning($0) }
+                    for c in containers { _ = Self.docker(["stop", "-t", "30", c]) }
+                    do {
+                        if !dbWork.restore.isEmpty {
+                            Self.lastImportSetAside += try Self.restoreServiceSchemas(
+                                from: "\(workDir)/\(Self.schemasEntry)", schemas: dbWork.restore)
+                        }
+                        for schema in dbWork.legacy {
+                            if let aside = try Self.setServiceSchemaAside(schema) {
+                                Self.lastImportSetAside.append("schema \(aside) in database \(Self.postgresDB) (in \(Self.postgresContainer))")
+                            }
+                        }
+                    } catch {
+                        NSLog("FalconPulsar: database restore FAILED — AI Engine / Command Center records NOT fully restored: \(error.localizedDescription)")
+                        Self.lastImportErrorCount += 1
+                    }
+                    for c in containers { _ = Self.docker(["start", c]) }
                 }
             }
             sanitizeRestoredEnv(preserved: preservedEnv)
@@ -907,6 +1159,20 @@ enum ConfigBackup {
         "FP_HOME",
         "FP_DATA_DIR", "FP_GATEWAY_DATA_DIR", "FP_ENGINE_DATA_DIR", "FP_COPILOT_DATA_DIR",
         "FP_GATEWAY_CONFIG", "FP_UID", "FP_GID",
+        // The database's passwords: the running database still expects the
+        // target's (it takes new ones only on its next start), so they are kept.
+        "FP_PG_ADMIN_PASSWORD", "FP_PG_GATEWAY_PASSWORD",
+        "FP_PG_ENGINE_PASSWORD", "FP_PG_COPILOT_PASSWORD",
+    ]
+
+    /// Portable secrets the backup's .env normally carries (its value wins),
+    /// but that an older backup may predate. When the restored .env has no
+    /// non-empty line for one, the target's value is kept instead of leaving
+    /// it unset. FP_MCP_TOKEN pairs the outside assistant service with
+    /// ai-gateway; both read it from this one .env. Same rule as the console's
+    /// keepIfMissingEnvKeys.
+    static let keepIfMissingEnvKeys = [
+        "FP_MCP_TOKEN",
     ]
 
     /// Reads the given keys out of the stack's current .env (KEY=VALUE lines).
@@ -964,6 +1230,29 @@ enum ConfigBackup {
                 }
             }
             if !found { lines.append(newLine); mutated = true }
+        }
+
+        // Portable secrets the backup predates: the target's value only when
+        // the restored .env has no non-empty line for the key; an empty line
+        // is filled in place.
+        for key in keepIfMissingEnvKeys {
+            guard let val = preserved[key], !val.isEmpty else { continue }
+            var present = false
+            var emptyAt: Int? = nil
+            for i in lines.indices {
+                let t = lines[i].trimmingCharacters(in: .whitespaces)
+                guard t.hasPrefix("\(key)=") else { continue }
+                if t == "\(key)=" { emptyAt = i; continue }
+                present = true
+                break
+            }
+            if present { continue }
+            if let at = emptyAt {
+                lines[at] = "\(key)=\(val)"
+            } else {
+                lines.append("\(key)=\(val)")
+            }
+            mutated = true
         }
 
         if mutated {

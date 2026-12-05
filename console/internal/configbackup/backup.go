@@ -25,8 +25,12 @@
 //	files/ssr.db                 ← semantic registry + terminology packs
 //	files/knowledge.db           ← user-authored knowledge documents
 //	files/watches.db             ← watches (what the plant is asked to keep an eye on)
-//	files/db_fp-agentics.db      ← AI Engine agents, reports, notification channels
-//	files/command-center.db      ← Command Center configuration
+//	files/db_fp-agentics.db      ← AI Engine record, from a stack that kept it in SQLite
+//	files/command-center.db      ← Command Center record, likewise
+//	files/postgres-schemas.dump  ← the records the AI Engine and Command Center
+//	                                keep in the stack's database: one pg_dump
+//	                                (custom format) of their schemas, whole.
+//	                                manifest.database_schemas names them.
 //	api/roles.json               ← GET /api/v1/roles
 //	api/users.json               ← GET /api/v1/users
 //	api/asset-types.json         ← GET /api/v1/asset-types       (NEW in v2)
@@ -43,6 +47,13 @@
 //	                                preference KV — applied first on import, and
 //	                                the only channel carrying datasource secrets
 //	                                (the public list endpoint masks them).
+//
+// On import the dump's schemas replace the ones in place, which are renamed
+// (<schema>_pre_restore_<time>), never dropped; the services that own them
+// are stopped for it and started again. An archive that still carries a
+// SQLite record for a service whose record is now in the database gets the
+// same treatment without a dump: the schema is set aside, empty, so the
+// service copies the restored file in on its next start.
 //
 // Every files/*.db above is snapshotted with VACUUM INTO inside its own
 // container: they are opened WAL, so a host-side read misses whatever is still
@@ -126,6 +137,69 @@ type ImportSummary struct {
 	TotalCreated int                     `json:"total_created"`
 	TotalSkipped int                     `json:"total_skipped"`
 	TotalErrors  int                     `json:"total_errors"`
+	// SetAside names what the import renamed out of the way in the database
+	// (never dropped), for the operator to remove when satisfied.
+	SetAside []string `json:"set_aside,omitempty"`
+}
+
+// Seams for tests: the database is reached through docker.
+var (
+	dumpServiceSchemas    = databackup.DumpServiceSchemas
+	restoreServiceSchemas = databackup.RestoreServiceSchemas
+	setServiceSchemaAside = databackup.SetServiceSchemaAside
+	postgresRunning       = databackup.PostgresRunning
+	stopServices          = databackup.StopServices
+	startServices         = databackup.StartServices
+)
+
+// databaseWork reads what an archive asks of the database: the schemas its
+// dump holds (restore), and the services whose record it carries as a SQLite
+// file with no dump for them (legacy: the schema is set aside so the service
+// copies the file in). Schema names come from the archive and are checked
+// against the ones this installer knows.
+func databaseWork(entries map[string]*zip.File) (restore, legacy []string, err error) {
+	_, hasDump := entries["files/"+databackup.ConfigSchemasEntry]
+	if hasDump {
+		var manifest map[string]any
+		if f, ok := entries["manifest.json"]; ok {
+			raw, rerr := readZipFile(f)
+			if rerr != nil {
+				return nil, nil, fmt.Errorf("unreadable manifest.json: %w", rerr)
+			}
+			_ = json.Unmarshal(raw, &manifest)
+		}
+		names, _ := manifest["database_schemas"].([]any)
+		for _, v := range names {
+			name, _ := v.(string)
+			if _, ok := databackup.KnownServiceSchema(name); !ok {
+				return nil, nil, fmt.Errorf("the backup names a database schema this installer does not restore: %q", name)
+			}
+			restore = append(restore, name)
+		}
+		if len(restore) == 0 {
+			return nil, nil, errors.New("the backup holds a database dump but its manifest does not say which schemas are in it")
+		}
+	}
+	in := func(list []string, name string) bool {
+		for _, x := range list {
+			if x == name {
+				return true
+			}
+		}
+		return false
+	}
+	for _, s := range databackup.ServiceSchemas {
+		if in(restore, s.Schema) {
+			continue
+		}
+		for _, store := range s.LegacyStores {
+			if _, ok := entries["files/"+store]; ok {
+				legacy = append(legacy, s.Schema)
+				break
+			}
+		}
+	}
+	return restore, legacy, nil
 }
 
 // SectionStats describes the outcome of importing one section of the backup.
@@ -165,6 +239,22 @@ func (s ImportSummary) HumanReadable() string {
 			name, st.Created, st.Skipped, st.Errors)
 		for _, msg := range st.ErrorDetails {
 			fmt.Fprintf(&b, "      ! %s\n", msg)
+		}
+	}
+	if st, ok := s.Sections["database"]; ok {
+		if st.Errors > 0 {
+			fmt.Fprintf(&b, "  • %-13s  FAILED — AI Engine / Command Center records NOT fully restored\n", "database")
+			for _, msg := range st.ErrorDetails {
+				fmt.Fprintf(&b, "      ! %s\n", msg)
+			}
+		} else {
+			fmt.Fprintf(&b, "  • %-13s  restored (AI Engine / Command Center records)\n", "database")
+		}
+	}
+	if len(s.SetAside) > 0 {
+		b.WriteString("  Set aside, not deleted (remove when satisfied):\n")
+		for _, a := range s.SetAside {
+			fmt.Fprintf(&b, "      %s\n", a)
 		}
 	}
 	return b.String()
@@ -309,6 +399,24 @@ func Export(ctx context.Context, output string, cli *api.Client, user, pass stri
 		capturedStores = append(capturedStores, store.Rel)
 	}
 
+	// The records the AI Engine and Command Center keep in the stack's
+	// database. One dump of their schemas, taken by the database itself as
+	// one snapshot. A database that is not running is a hole in the backup,
+	// said in the manifest and to the caller like any other.
+	var capturedSchemas []string
+	{
+		var dump bytes.Buffer
+		schemas, err := dumpServiceSchemas(ctx, dbEnv, &dump)
+		if err != nil {
+			sectionErrors = append(sectionErrors, "database: "+err.Error())
+		} else if len(schemas) > 0 {
+			if err := writeZipFile(zw, "files/"+databackup.ConfigSchemasEntry, dump.Bytes()); err != nil {
+				return err
+			}
+			capturedSchemas = schemas
+		}
+	}
+
 	// API endpoints harvested as JSON files inside the zip. Order doesn't
 	// matter here (we only read; ordering is handled at import time to
 	// satisfy parent/child dependencies).
@@ -380,6 +488,7 @@ func Export(ctx context.Context, output string, cli *api.Client, user, pass stri
 		"source_platform":      runtime.GOOS,
 		"sections":             capturedSections,
 		"config_stores":        capturedStores,
+		"database_schemas":     capturedSchemas,
 		"bundle":               bundleCaptured,
 		"incomplete":           len(sectionErrors) > 0,
 		"errors":               sectionErrors,
@@ -452,6 +561,18 @@ func Import(ctx context.Context, input string, cli *api.Client, user, pass strin
 		entries[f.Name] = f
 	}
 
+	// What this archive asks of the database, decided before anything is
+	// changed: a dump to load must have a database to load it into.
+	restoreSchemas, legacySchemas, err := databaseWork(entries)
+	if err != nil {
+		return summary, err
+	}
+	pgEnv := databackup.LoadEnv(home)
+	if len(restoreSchemas) > 0 && !postgresRunning(ctx, pgEnv) {
+		return summary, errors.New("this backup holds records the AI Engine or Command Center keep in the database, " +
+			"but the database is not running; start the stack (fp start) and import again. Nothing was changed")
+	}
+
 	// Machine/host-specific .env keys must NOT be transplanted across hosts on
 	// restore: they encode absolute host paths and the host uid/gid. A backup
 	// taken on one host (e.g. macOS FP_DATA_DIR=/Users/alice/falconpulsar/data)
@@ -460,7 +581,7 @@ func Import(ctx context.Context, input string, cli *api.Client, user, pass strin
 	// Docker auto-creates an empty dir -> core sees no database and crash-loops
 	// on first-run init. Capture the TARGET's values BEFORE the backup's .env
 	// overwrites them; sanitizeRestoredEnv re-applies them below.
-	preservedEnv := readEnvValues(filepath.Join(home, ".env"), machineSpecificEnvKeys)
+	preservedEnv := readEnvValues(filepath.Join(home, ".env"), append(append([]string{}, machineSpecificEnvKeys...), keepIfMissingEnvKeys...))
 	// Resolve the target BEFORE extracting the source .env. Keep implicit
 	// target defaults too: omitted FP_*_DATA_DIR keys must not adopt source
 	// paths and overwrite that installation's databases or WAL sidecars.
@@ -519,6 +640,69 @@ func Import(ctx context.Context, input string, cli *api.Client, user, pass strin
 			}
 		}
 	}
+	// The records in the database. The services that own them are stopped
+	// for it (one that kept running would go on with what it holds in memory
+	// and write into the new record) and started again afterwards.
+	if len(restoreSchemas)+len(legacySchemas) > 0 {
+		st := SectionStats{}
+		fail := func(err error) {
+			st.Errors++
+			st.ErrorDetails = append(st.ErrorDetails, err.Error())
+			summary.TotalErrors++
+		}
+		if !postgresRunning(ctx, pgEnv) {
+			// Only reachable with legacy stores alone (a dump was refused
+			// above). A stack with no database reads the SQLite files as it
+			// always did; one whose database is merely stopped will not.
+			fail(errors.New("the database is not running, so the records it holds for " + strings.Join(legacySchemas, ", ") +
+				" were left in place; if this stack keeps those records in the database, the restored SQLite files will NOT be read"))
+		} else {
+			var containers []string
+			for _, name := range append(append([]string{}, restoreSchemas...), legacySchemas...) {
+				if s, ok := databackup.KnownServiceSchema(name); ok {
+					containers = append(containers, s.Container)
+				}
+			}
+			stopped, err := stopServices(ctx, pgEnv, containers)
+			if err != nil {
+				fail(fmt.Errorf("stopping the services: %w", err))
+			} else {
+				if len(restoreSchemas) > 0 {
+					rc, oerr := entries["files/"+databackup.ConfigSchemasEntry].Open()
+					if oerr != nil {
+						fail(oerr)
+					} else {
+						asides, rerr := restoreServiceSchemas(ctx, pgEnv, rc, restoreSchemas)
+						rc.Close()
+						if rerr != nil {
+							fail(rerr)
+						} else {
+							st.Created += len(restoreSchemas)
+							summary.TotalCreated += len(restoreSchemas)
+							summary.SetAside = append(summary.SetAside, asides...)
+						}
+					}
+				}
+				for _, name := range legacySchemas {
+					aside, aerr := setServiceSchemaAside(ctx, pgEnv, name)
+					if aerr != nil {
+						fail(aerr)
+						continue
+					}
+					st.Created++
+					summary.TotalCreated++
+					if aside != "" {
+						summary.SetAside = append(summary.SetAside, "schema "+aside+" in database falconpulsar")
+					}
+				}
+			}
+			if err := startServices(ctx, stopped); err != nil {
+				fail(fmt.Errorf("starting the services again: %w", err))
+			}
+		}
+		summary.Sections["database"] = st
+	}
+
 	// Legacy back-compat: a backup taken on a pre-mandatory-gateway install
 	// may carry FP_AI_GATEWAY_ENABLED=false. AI is a required component —
 	// force the key to true so older fp/tray binaries that still read it
@@ -891,6 +1075,22 @@ func inspectDeclaredContents(manifest map[string]any, entries map[string]*zip.Fi
 			}
 		}
 	}
+	if value, present := manifest["database_schemas"]; present && value != nil {
+		names, ok := value.([]any)
+		if !ok {
+			problems = append(problems, "manifest database_schemas is not an array")
+		} else {
+			for _, v := range names {
+				name, _ := v.(string)
+				if _, known := databackup.KnownServiceSchema(name); !known {
+					problems = append(problems, "manifest database_schemas contains an invalid schema name")
+				}
+			}
+			if len(names) > 0 {
+				expected = append(expected, "files/"+databackup.ConfigSchemasEntry)
+			}
+		}
+	}
 	for _, name := range expected {
 		f, ok := entries[name]
 		if !ok {
@@ -1066,6 +1266,7 @@ func Inspect(path, user, pass string) (InspectResult, error) {
 	for _, store := range databackup.ConfigStores(databackup.Env{}) {
 		stackNames = append(stackNames, strings.ReplaceAll(store.Rel, "/", "_"))
 	}
+	stackNames = append(stackNames, databackup.ConfigSchemasEntry)
 	for _, name := range stackNames {
 		f, ok := entries["files/"+name]
 		if !ok {
@@ -1573,6 +1774,23 @@ var machineSpecificEnvKeys = []string{
 	"FP_GATEWAY_CONFIG",
 	"FP_UID",
 	"FP_GID",
+	// The database's passwords. A configuration restore does not touch the
+	// database or restart it, and the running database still expects the
+	// target's passwords (it takes new ones only on its next start). Carrying
+	// the backup's would lock the services out until then.
+	"FP_PG_ADMIN_PASSWORD",
+	"FP_PG_GATEWAY_PASSWORD",
+	"FP_PG_ENGINE_PASSWORD",
+	"FP_PG_COPILOT_PASSWORD",
+}
+
+// keepIfMissingEnvKeys are portable secrets the backup's .env normally carries
+// (its value wins), but that an older backup may predate. When the restored
+// .env lacks one, the target's value is kept instead of leaving it unset.
+// FP_MCP_TOKEN pairs the outside assistant service with ai-gateway; both read
+// it from this one .env, so any value works as long as it is not empty.
+var keepIfMissingEnvKeys = []string{
+	"FP_MCP_TOKEN",
 }
 
 // readEnvValues returns the values of the given keys found in a KEY=VALUE
@@ -1651,6 +1869,37 @@ func sanitizeRestoredEnv(path string, preserved map[string]string) {
 		}
 		if !found {
 			lines = append(lines, newLine)
+			changed = true
+		}
+	}
+
+	// Portable secrets the backup predates: append the target's value only
+	// when the restored .env has no non-empty line for the key.
+	for _, key := range keepIfMissingEnvKeys {
+		val := preserved[key]
+		if val == "" {
+			continue
+		}
+		present, emptyAt := false, -1
+		for i, line := range lines {
+			t := strings.TrimSpace(line)
+			if !strings.HasPrefix(t, key+"=") {
+				continue
+			}
+			if t == key+"=" {
+				emptyAt = i
+				continue
+			}
+			present = true
+			break
+		}
+		switch {
+		case present:
+		case emptyAt >= 0:
+			lines[emptyAt] = key + "=" + val
+			changed = true
+		default:
+			lines = append(lines, key+"="+val)
 			changed = true
 		}
 	}

@@ -26,6 +26,11 @@
 //     retry + healthcheck wait baked in (existing.sh:fp_try_upgrade_
 //     fastpath). Reusing it means a single tested code path.
 //
+//   - No installer is ever placed beside fp, so in practice "apply" is the
+//     inline pull-and-recreate below. On the update that moves the services'
+//     records into the database it takes a backup first, stops on a second
+//     attempt, and puts the files back if it fails (dbmove.go).
+//
 // What this file does NOT do:
 //   - Refresh compose.yml / nginx.conf (full install.sh in upgrade
 //     mode handles those when they change). Tray-driven update is
@@ -73,6 +78,10 @@ type ComponentUpdateStatus struct {
 	ErrorKind string `json:"error_kind,omitempty"`
 	// Human-readable error message (raw) for diagnostics. Empty on success.
 	Error string `json:"error,omitempty"`
+	// What the remote image needs that this installer does not set up
+	// (requires.go). Non-empty means `fp update --apply` will refuse until
+	// the installer is updated.
+	NeedsInstaller []string `json:"needs_installer,omitempty"`
 }
 
 // HostComponentStatus is one row in the "host components" section of the
@@ -110,6 +119,8 @@ type UpdateCheckResult struct {
 	Components []ComponentUpdateStatus `json:"components"`
 	// True iff any component has an update available.
 	Any bool `json:"any_update_available"`
+	// True iff any component's remote image needs a newer installer.
+	InstallerTooOld bool `json:"installer_too_old"`
 	// True iff any component had a registry probe failure (any non-empty
 	// ErrorKind). The caller can use this to surface a connectivity
 	// modal in the tray instead of "no updates."
@@ -158,6 +169,16 @@ func componentsForCheck() []componentSpec {
 	if copilotInStack() {
 		specs = append(specs,
 			componentSpec{displayName: "Command Center", containerName: "falconpulsar-copilot", imageBaseName: "copilot"})
+	}
+	// The outside assistant service: only when it is on (see MCPEnabled).
+	if MCPEnabled() {
+		specs = append(specs,
+			componentSpec{displayName: "Outside assistant service", containerName: "falconpulsar-mcp", imageBaseName: "mcp"})
+	}
+	// The database: when Command Center or its own profile is on.
+	if PostgresEnabled() {
+		specs = append(specs,
+			componentSpec{displayName: "Database", containerName: "falconpulsar-postgres", imageBaseName: "postgres"})
 	}
 	return specs
 }
@@ -258,6 +279,15 @@ func CheckImageUpdates(ctx context.Context) UpdateCheckResult {
 				row.UpdateAvailable = true
 				out.Any = true
 			}
+			// Only an image that differs from the running one can bring a
+			// new requirement, so the second registry call is spent there.
+			// A stopped stack is covered by the same check in ApplyUpdates.
+			if row.UpdateAvailable {
+				if missing := missingRequirements(remoteRequirements(ctx, ref)); len(missing) > 0 {
+					row.NeedsInstaller = missing
+					out.InstallerTooOld = true
+				}
+			}
 		}
 		out.Components = append(out.Components, row)
 	}
@@ -268,6 +298,19 @@ func CheckImageUpdates(ctx context.Context) UpdateCheckResult {
 func componentImageRef(registry, tag, component string) string {
 	if component == "copilot" {
 		if override := envFromDotEnv("FP_COPILOT_IMAGE_TAG"); override != "" {
+			tag = override
+		}
+	}
+	if component == "mcp" {
+		if override := envFromDotEnv("FP_MCP_IMAGE_TAG"); override != "" {
+			tag = override
+		}
+	}
+	// The database image has no stack version: compose runs
+	// FP_POSTGRES_IMAGE_TAG, or "latest" when that is unset.
+	if component == "postgres" {
+		tag = "latest"
+		if override := envFromDotEnv("FP_POSTGRES_IMAGE_TAG"); override != "" {
 			tag = override
 		}
 	}
@@ -560,6 +603,14 @@ func envFromDotEnv(key string) string {
 // stdout/stderr are streamed to the caller so the tray app can surface
 // progress in real time.
 func ApplyUpdates(ctx context.Context, stdout, stderr io.Writer) error {
+	// Before either path pulls anything: a published image that needs
+	// something this installer's compose file does not give it would start
+	// and fail. Refuse the whole update and say what to do (requires.go).
+	if unmet := CheckImageRequirements(ctx); len(unmet) > 0 {
+		fmt.Fprint(stderr, UnmetRequirementsMessage(unmet))
+		return fmt.Errorf("the installer on this machine is too old for the published images")
+	}
+
 	// Path 1: bundled installer. The full installer ships beside fp in
 	// `${FP_HOME}/installer/linux/install.sh` (or macos/, picked at
 	// install time). The native install.sh handles upgrade fast-path
@@ -605,6 +656,14 @@ func ApplyUpdates(ctx context.Context, stdout, stderr io.Writer) error {
 	// may have on the same image ID.
 	prevImageIDs := SnapshotComposeImageIDs(ctx)
 
+	// The services' records move from files into the database on their first
+	// start with an image that keeps them there. A backup comes before
+	// anything else on that update (dbmove.go).
+	move := pendingDatabaseMove(ctx)
+	if err := move.backupFirst(ctx, stdout, stderr); err != nil {
+		return err
+	}
+
 	// Gateway prerequisites (mandatory component). FP_GATEWAY_SECRET and
 	// gateway.yaml are created only when missing — the secret is NEVER
 	// regenerated, since rotating it would orphan provider keys encrypted
@@ -628,12 +687,32 @@ func ApplyUpdates(ctx context.Context, stdout, stderr io.Writer) error {
 		_ = SetEnvValue("FP_GATEWAY_CONFIG", filepath.Join(HomeDir(), "gateway.yaml"))
 	}
 
+	// The outside assistant service is on by default; same migration as the
+	// bundled installer's upgrade. When it is turned off, an `up -d` without
+	// its profile would leave a running container alone, so remove it.
+	mcpChanges, err := EnsureMCPDefault()
+	if err != nil {
+		return fmt.Errorf("update .env for the outside assistant service: %w", err)
+	}
+	for _, c := range mcpChanges {
+		fmt.Fprintln(stdout, c)
+	}
+	if !MCPEnabled() {
+		_ = composeRun(ctx, io.Discard, io.Discard, "--profile", "mcp", "rm", "-sf", "mcp")
+	}
+
 	fmt.Fprintln(stdout, "Pulling latest images…")
-	if err := Compose(ctx, stdout, stderr, "pull"); err != nil {
+	if err := composeRun(ctx, stdout, stderr, "pull"); err != nil {
 		return fmt.Errorf("docker compose pull failed: %w", err)
 	}
+	// Before a service is changed: a second attempt at the move stops here.
+	if err := move.checkSecondAttempt(ctx, stdout, stderr); err != nil {
+		return err
+	}
 	fmt.Fprintln(stdout, "Recreating containers…")
-	if err := Compose(ctx, stdout, stderr, "up", "-d"); err != nil {
+	move.servicesStarting()
+	if err := composeRun(ctx, stdout, stderr, "up", "-d"); err != nil {
+		move.failed(stderr)
 		// Compose's own message for a name clash names only the offending
 		// container id, which tells the operator nothing about who owns it.
 		// Resolve the owner and say what to do about it.
@@ -649,8 +728,13 @@ func ApplyUpdates(ctx context.Context, stdout, stderr io.Writer) error {
 	// gateway must fail the update rather than pass silently. 180s matches
 	// fp_wait_for_gateway_ready's contract in shared/lib/bootstrap.sh.
 	fmt.Fprintln(stdout, "Waiting for the AI gateway to become healthy…")
-	if !waitGatewayHealthy(ctx, 180) {
+	if !gatewayHealthy(ctx, 180) {
+		move.failed(stderr)
 		return fmt.Errorf("AI gateway did not report healthy — check `docker logs falconpulsar-ai-gateway`")
+	}
+	if name := move.waitServices(ctx); name != "" {
+		move.failed(stderr)
+		return fmt.Errorf("%s did not report healthy — check `docker logs %s`", name, name)
 	}
 
 	// Best-effort cleanup, only now that the new images have proved themselves.
@@ -705,6 +789,9 @@ func ensureGatewayDataDir() error {
 	}
 	return nil
 }
+
+// gatewayHealthy is waitGatewayHealthy; a variable so tests can stand in.
+var gatewayHealthy = waitGatewayHealthy
 
 // waitGatewayHealthy polls the AI gateway's /health endpoint at
 // FP_GATEWAY_BIND:FP_GATEWAY_PORT (defaults 127.0.0.1:7436, honoring .env

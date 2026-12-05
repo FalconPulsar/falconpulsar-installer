@@ -550,6 +550,307 @@ namespace FalconPulsar.Tray
         // interpolated value is quoted rather than trusted.
         private static string ShellQuote(string value) => "'" + value.Replace("'", "'\\''") + "'";
 
+        // ---- The records the services keep in the database ----
+        //
+        // The AI Engine and Command Center keep their records in the stack's
+        // database, each in a schema of its own name. The archive carries one
+        // dump of those schemas, whole (files/postgres-schemas.dump), and its
+        // manifest names them (database_schemas). Mirrors
+        // console/internal/databackup/schemas.go.
+        //
+        // A restore never drops what is there: each schema in place is renamed
+        // to <schema>_pre_restore_<time> and a new one takes its name.
+
+        public const string SchemasEntry = "postgres-schemas.dump";
+        private const string PostgresContainer = "falconpulsar-postgres";
+        private const string PostgresDb = "falconpulsar";
+
+        private sealed class ServiceSchema
+        {
+            public string Schema;       // also the login that owns it
+            public string Container;    // the service's container
+            public string[] LegacyStores;  // the SQLite files (under files/) that held the record before
+        }
+
+        // A schema with no tables is never dumped. The AI Gateway's second
+        // schema, gateway_history (conversations, what it remembers about each
+        // person, proposals), is deliberately not here: it is history, and
+        // restoring a configuration must leave it alone.
+        private static readonly ServiceSchema[] ServiceSchemas =
+        {
+            new ServiceSchema { Schema = "gateway", Container = "falconpulsar-ai-gateway",
+                LegacyStores = new[] { "ai_config.db", "ssr.db", "knowledge.db", "watches.db" } },
+            new ServiceSchema { Schema = "engine", Container = "falconpulsar-ai-engine", LegacyStores = new[] { "db_fp-agentics.db" } },
+            new ServiceSchema { Schema = "copilot", Container = "falconpulsar-copilot", LegacyStores = new[] { "command-center.db" } },
+        };
+
+        private static ServiceSchema KnownServiceSchema(string name)
+        {
+            foreach (var s in ServiceSchemas)
+                if (s.Schema == name) return s;
+            return null;
+        }
+
+        /// <summary>What the last ImportAsync renamed out of the way in the
+        /// database instead of deleting. Read by the tray to tell the user.</summary>
+        public static List<string> LastImportSetAside = new List<string>();
+
+        /// <summary>What the last ImportAsync could not do with the records in
+        /// the database. Each one is also counted in LastImportErrorCount.</summary>
+        public static List<string> LastImportDatabaseProblems = new List<string>();
+
+        // Statements are built from the fixed names above only; a name read
+        // from an archive is checked with KnownServiceSchema first.
+        private static async Task<string> PsqlAsync(string statement)
+        {
+            var (exitCode, output) = await RunInDistroAsync(
+                $"docker exec {PostgresContainer} psql -X -q -At -v ON_ERROR_STOP=1 -d {PostgresDb} -c {ShellQuote(statement)}");
+            if (exitCode != 0) throw new BackupException("database: " + OneLine(output));
+            return output.Trim();
+        }
+
+        private static async Task<bool> SchemaHasTablesAsync(string schema)
+        {
+            var n = await PsqlAsync($"SELECT count(*) FROM pg_tables WHERE schemaname = '{schema}'");
+            return n.Length > 0 && n != "0";
+        }
+
+        // A dump is binary and RunInDistroAsync returns text, so the dump goes
+        // through a file inside the distro, which Windows reads and writes
+        // over \\wsl.localhost.
+        private static string NewDistroTempPath() =>
+            "/tmp/fpconfig-schemas-" + Guid.NewGuid().ToString("N") + ".dump";
+
+        private static string SchemaFlags(List<string> schemas)
+        {
+            var sb = new StringBuilder();
+            foreach (var s in schemas) sb.Append(" --schema=").Append(s);
+            return sb.ToString();
+        }
+
+        /// <summary>Dumps every service schema that holds a table into hostDst
+        /// (pg_dump, custom format, one snapshot) and names them. An empty list
+        /// means there was nothing to dump, and no file is written.</summary>
+        private static async Task<List<string>> DumpServiceSchemasAsync(string hostDst)
+        {
+            if (!await IsContainerRunningAsync(PostgresContainer))
+                throw new BackupException(
+                    $"{PostgresContainer} is not running, so the records the AI Engine and Command Center keep in it cannot be exported");
+            var schemas = new List<string>();
+            foreach (var s in ServiceSchemas)
+                if (await SchemaHasTablesAsync(s.Schema)) schemas.Add(s.Schema);
+            if (schemas.Count == 0) return schemas;
+
+            var tmp = NewDistroTempPath();
+            try
+            {
+                var (exitCode, output) = await RunInDistroAsync(
+                    $"umask 077; docker exec {PostgresContainer} pg_dump --format=custom --dbname={PostgresDb} '--exclude-table-data=engine.catalog_*'"
+                    + SchemaFlags(schemas) + $" > {ShellQuote(tmp)}");
+                if (exitCode != 0) throw new BackupException("dump: " + OneLine(output));
+                File.Copy(HostPathForLinuxPath(tmp), hostDst, overwrite: true);
+            }
+            finally
+            {
+                await RunInDistroAsync($"rm -f {ShellQuote(tmp)}");
+            }
+            return schemas;
+        }
+
+        private static async Task<string> AsideNameAsync(string schema)
+        {
+            var baseName = schema + "_pre_restore_" + DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
+            var name = baseName;
+            for (int n = 2; ; n++)
+            {
+                if (await PsqlAsync($"SELECT 1 FROM pg_namespace WHERE nspname = '{name}'") != "1") return name;
+                if (n > 100)
+                    throw new BackupException($"no free name to set schema {schema} aside (tried {baseName} … {name})");
+                name = baseName + "_" + n;
+            }
+        }
+
+        /// <summary>Renames a service's schema out of the way and puts an empty
+        /// one, owned by the same login, in its place. The service must be
+        /// stopped. Returns the new name of what was set aside, or "" when the
+        /// schema held no table (it is then left as it is).
+        ///
+        /// Used on its own when a backup from before the move is restored: the
+        /// service then finds an empty record beside its restored SQLite file,
+        /// and copies the file in on its next start.</summary>
+        private static async Task<string> SetServiceSchemaAsideAsync(string schema)
+        {
+            if (KnownServiceSchema(schema) == null)
+                throw new BackupException($"\"{schema}\" is not a service schema");
+            bool hasTables = await SchemaHasTablesAsync(schema);
+            bool exists = await PsqlAsync($"SELECT 1 FROM pg_namespace WHERE nspname = '{schema}'") == "1";
+            if (exists && !hasTables) return "";
+            if (!exists)
+            {
+                await PsqlAsync($"CREATE SCHEMA {schema} AUTHORIZATION {schema}");
+                return "";
+            }
+            var aside = await AsideNameAsync(schema);
+            // One -c, so one transaction: the name is never without a schema.
+            await PsqlAsync($"ALTER SCHEMA {schema} RENAME TO {aside}; CREATE SCHEMA {schema} AUTHORIZATION {schema}");
+            return aside;
+        }
+
+        /// <summary>Loads the named schemas from a dump made by
+        /// DumpServiceSchemasAsync. The services that own them must be stopped.
+        /// Each schema in place is set aside first; only objects inside the
+        /// named schemas are taken from the dump, all in one transaction. If
+        /// the load fails, the new schemas are dropped and the ones set aside
+        /// get their names back. Returns what was set aside.</summary>
+        private static async Task<List<string>> RestoreServiceSchemasAsync(string hostDump, List<string> schemas)
+        {
+            var result = new List<string>();
+            if (schemas.Count == 0) return result;
+            foreach (var s in schemas)
+                if (KnownServiceSchema(s) == null)
+                    throw new BackupException($"the backup names a schema this installer does not restore: \"{s}\"");
+            if (!await IsContainerRunningAsync(PostgresContainer))
+                throw new BackupException($"{PostgresContainer} is not running: the records in the backup cannot be restored");
+
+            var asides = new Dictionary<string, string>();
+            async Task<string> UndoAsync()
+            {
+                string firstError = null;
+                foreach (var s in schemas)
+                {
+                    var stmt = $"DROP SCHEMA IF EXISTS {s} CASCADE";
+                    if (asides.TryGetValue(s, out var a) && a.Length > 0)
+                        stmt += $"; ALTER SCHEMA {a} RENAME TO {s}";
+                    else
+                        stmt += $"; CREATE SCHEMA {s} AUTHORIZATION {s}";
+                    try { await PsqlAsync(stmt); }
+                    catch (Exception ex) { firstError ??= ex.Message; }
+                }
+                return firstError;
+            }
+
+            foreach (var s in schemas)
+            {
+                try { asides[s] = await SetServiceSchemaAsideAsync(s); }
+                catch (Exception ex)
+                {
+                    var undoError = await UndoAsync();
+                    if (undoError != null)
+                        throw new BackupException($"{ex.Message}; and what was set aside could not be put back ({undoError})");
+                    throw;
+                }
+            }
+
+            var tmp = NewDistroTempPath();
+            string loadError = null;
+            try
+            {
+                // Created inside the distro first, so it belongs to the stack's
+                // user and nobody else can read it; then filled from Windows.
+                var (madeCode, madeOutput) = await RunInDistroAsync($"umask 077; : > {ShellQuote(tmp)}");
+                if (madeCode != 0) throw new BackupException(OneLine(madeOutput));
+                File.Copy(hostDump, HostPathForLinuxPath(tmp), overwrite: true);
+                var (exitCode, output) = await RunInDistroAsync(
+                    $"docker exec -i {PostgresContainer} pg_restore --exit-on-error --single-transaction --dbname={PostgresDb}"
+                    + SchemaFlags(schemas) + $" < {ShellQuote(tmp)}");
+                if (exitCode != 0) loadError = OneLine(output);
+            }
+            catch (Exception ex) { loadError = ex.Message; }
+            finally
+            {
+                await RunInDistroAsync($"rm -f {ShellQuote(tmp)}");
+            }
+            if (loadError != null)
+            {
+                var undoError = await UndoAsync();
+                if (undoError != null)
+                    throw new BackupException(
+                        $"loading the records failed ({loadError}), and the previous ones could not be put back ({undoError}): "
+                        + "they are still in the database under a _pre_restore_ name");
+                throw new BackupException("loading the records failed; the previous ones are back in place: " + loadError);
+            }
+            foreach (var s in schemas)
+                if (asides.TryGetValue(s, out var a) && a.Length > 0)
+                    result.Add($"schema {a} in database {PostgresDb} (drop it with: docker exec {PostgresContainer} "
+                               + $"psql -d {PostgresDb} -c 'DROP SCHEMA {a} CASCADE')");
+            return result;
+        }
+
+        // A service that reads its record while the schema under it is replaced
+        // would go on with what it holds in memory, and one that writes would
+        // put rows into the new record before its own start has looked at it.
+        private static async Task<List<string>> StopServicesAsync(List<string> containers)
+        {
+            var stopped = new List<string>();
+            foreach (var c in containers)
+            {
+                if (stopped.Contains(c) || !await IsContainerRunningAsync(c)) continue;
+                var (exitCode, output) = await RunInDistroAsync($"docker stop -t 30 {ShellQuote(c)}");
+                if (exitCode != 0) throw new BackupException($"docker stop {c}: {OneLine(output)}");
+                stopped.Add(c);
+            }
+            return stopped;
+        }
+
+        private static async Task<string> StartServicesAsync(List<string> containers)
+        {
+            string firstError = null;
+            foreach (var c in containers)
+            {
+                var (exitCode, output) = await RunInDistroAsync($"docker start {ShellQuote(c)}");
+                if (exitCode != 0) firstError ??= $"docker start {c}: {OneLine(output)}";
+            }
+            return firstError;
+        }
+
+        /// <summary>What an extracted archive asks of the database: the schemas
+        /// its dump holds (restore), and the services whose record it carries as
+        /// a SQLite file with no dump for them (legacy: the schema is set aside
+        /// so the service copies the file in). Schema names come from the
+        /// archive and are checked against the ones this installer knows.</summary>
+        private static (List<string> restore, List<string> legacy) DatabaseWork(string workDir)
+        {
+            var restore = new List<string>();
+            var legacy = new List<string>();
+            var filesDir = Path.Combine(workDir, "files");
+            if (File.Exists(Path.Combine(filesDir, SchemasEntry)))
+            {
+                JsonNode manifest = null;
+                var manifestPath = Path.Combine(workDir, "manifest.json");
+                if (File.Exists(manifestPath))
+                {
+                    try { manifest = JsonNode.Parse(File.ReadAllText(manifestPath)); }
+                    catch { }
+                }
+                if (manifest is JsonObject && manifest["database_schemas"] is JsonArray names)
+                {
+                    foreach (var item in names)
+                    {
+                        string name = null;
+                        try { name = item?.GetValue<string>(); } catch { }
+                        if (name == null || KnownServiceSchema(name) == null)
+                            throw new BackupException(
+                                $"the backup names a database schema this installer does not restore: \"{name}\"");
+                        if (!restore.Contains(name)) restore.Add(name);
+                    }
+                }
+                if (restore.Count == 0)
+                    throw new BackupException(
+                        "the backup holds a database dump but its manifest does not say which schemas are in it");
+            }
+            foreach (var s in ServiceSchemas)
+            {
+                if (restore.Contains(s.Schema)) continue;
+                foreach (var store in s.LegacyStores)
+                {
+                    if (!File.Exists(Path.Combine(filesDir, store))) continue;
+                    legacy.Add(s.Schema);
+                    break;
+                }
+            }
+            return (restore, legacy);
+        }
+
         // Docker, python and node all fail with multi-line output; the export
         // report lists one line per problem, so flatten and cap it.
         private static string OneLine(string output)
@@ -573,6 +874,7 @@ namespace FalconPulsar.Tray
             var problems = new List<string>();
             var capturedSections = new List<string>();
             var capturedStores = new List<string>();
+            var capturedSchemas = new List<string>();
             bool bundleCaptured = false;
             try
             {
@@ -604,6 +906,18 @@ namespace FalconPulsar.Tray
                         // pass for complete.
                         problems.Add($"{store.Rel}: {ex.Message}");
                     }
+                }
+
+                // The records the AI Engine and Command Center keep in the
+                // database: one dump of their schemas, whole. A database that
+                // is not running is a hole in the backup, and is said.
+                try
+                {
+                    capturedSchemas = await DumpServiceSchemasAsync(Path.Combine(filesDir, SchemasEntry));
+                }
+                catch (Exception ex)
+                {
+                    problems.Add($"database: {ex.Message}");
                 }
 
                 var apiDir = Path.Combine(workDir, "api");
@@ -705,6 +1019,7 @@ namespace FalconPulsar.Tray
                     source_platform = "Windows",
                     sections = capturedSections,
                     config_stores = capturedStores,
+                    database_schemas = capturedSchemas,
                     bundle = bundleCaptured,
                     incomplete = problems.Count > 0,
                     errors = problems
@@ -754,6 +1069,21 @@ namespace FalconPulsar.Tray
             "FP_HOME",
             "FP_DATA_DIR", "FP_GATEWAY_DATA_DIR", "FP_ENGINE_DATA_DIR", "FP_COPILOT_DATA_DIR",
             "FP_GATEWAY_CONFIG", "FP_UID", "FP_GID",
+            // The database's passwords: the running database still expects the
+            // target's (it takes new ones only on its next start), so they are kept.
+            "FP_PG_ADMIN_PASSWORD", "FP_PG_GATEWAY_PASSWORD",
+            "FP_PG_ENGINE_PASSWORD", "FP_PG_COPILOT_PASSWORD",
+        };
+
+        // Portable secrets the backup's .env normally carries (its value wins),
+        // but that an older backup may predate. When the restored .env has no
+        // non-empty line for one, the target's value is kept instead of leaving
+        // it unset. FP_MCP_TOKEN pairs the outside assistant service with
+        // ai-gateway; both read it from this one .env. Same rule as the
+        // console's keepIfMissingEnvKeys.
+        private static readonly string[] KeepIfMissingEnvKeys =
+        {
+            "FP_MCP_TOKEN",
         };
 
         // Reads the given keys out of a KEY=VALUE .env file. Comment/blank
@@ -785,6 +1115,8 @@ namespace FalconPulsar.Tray
         public static async Task ImportAsync(string inputPath, AdminCredentials creds)
         {
             LastImportErrorCount = 0;
+            LastImportSetAside = new List<string>();
+            LastImportDatabaseProblems = new List<string>();
             // CoreBaseUrl re-reads FP_REST_PORT from the stack's .env on every
             // call, and this import OVERWRITES that .env partway through — so a
             // backup carrying a different port would send everything after that
@@ -802,6 +1134,15 @@ namespace FalconPulsar.Tray
                 Directory.CreateDirectory(workDir);
                 ZipFile.ExtractToDirectory(zipPath, workDir);
 
+                // What this archive asks of the database, decided before
+                // anything is changed: a dump to load must have a database to
+                // load it into.
+                var (restoreSchemas, legacySchemas) = DatabaseWork(workDir);
+                if (restoreSchemas.Count > 0 && !await IsContainerRunningAsync(PostgresContainer))
+                    throw new BackupException(
+                        "This backup holds records the AI Engine or Command Center keep in the database, "
+                        + "but the database is not running. Start the stack and import again. Nothing was changed.");
+
                 // Restore config files
                 var filesDir = Path.Combine(workDir, "files");
                 if (Directory.Exists(filesDir))
@@ -817,7 +1158,9 @@ namespace FalconPulsar.Tray
                     // Capture the current values BEFORE the backup's .env
                     // overwrites them, then re-apply them below.
                     var envPath = Path.Combine(FalconPulsarHomeDir, ".env");
-                    var preservedEnv = ReadEnvValues(envPath, MachineSpecificEnvKeys);
+                    var preservedKeys = new List<string>(MachineSpecificEnvKeys);
+                    preservedKeys.AddRange(KeepIfMissingEnvKeys);
+                    var preservedEnv = ReadEnvValues(envPath, preservedKeys.ToArray());
 
                     foreach (var name in new[] { "compose.yml", ".env", "gateway.yaml", "engine-seccomp.json" })
                     {
@@ -861,6 +1204,27 @@ namespace FalconPulsar.Tray
                                 }
                             }
                             if (!found) { lines.Add(newLine); changed = true; }
+                        }
+                        // Portable secrets the backup predates: the target's
+                        // value only when the restored .env has no non-empty
+                        // line for the key; an empty line is filled in place.
+                        foreach (var key in KeepIfMissingEnvKeys)
+                        {
+                            if (!preservedEnv.TryGetValue(key, out var val) || val.Length == 0) continue;
+                            bool present = false;
+                            int emptyAt = -1;
+                            for (int i = 0; i < lines.Count; i++)
+                            {
+                                var t = lines[i].Trim();
+                                if (!t.StartsWith(key + "=")) continue;
+                                if (t == key + "=") { emptyAt = i; continue; }
+                                present = true;
+                                break;
+                            }
+                            if (present) continue;
+                            if (emptyAt >= 0) lines[emptyAt] = key + "=" + val;
+                            else lines.Add(key + "=" + val);
+                            changed = true;
                         }
                         // Write with LF line endings: this .env lives inside
                         // WSL and is sourced by bash, which would treat the
@@ -907,6 +1271,66 @@ namespace FalconPulsar.Tray
                                     $"({ex.Message}) — the restored {store.Rel} would be unreadable.");
                             }
                         }
+                    }
+                }
+
+                // The records in the database. The services that own them are
+                // stopped for it (one that kept running would go on with what
+                // it holds in memory and write into the new record) and started
+                // again afterwards.
+                if (restoreSchemas.Count + legacySchemas.Count > 0)
+                {
+                    void Fail(string message)
+                    {
+                        LastImportDatabaseProblems.Add(message);
+                        LastImportErrorCount++;
+                    }
+                    if (!await IsContainerRunningAsync(PostgresContainer))
+                    {
+                        // Only reachable with legacy stores alone (a dump was
+                        // refused above). A stack with no database reads the
+                        // SQLite files as it always did; one whose database is
+                        // merely stopped will not.
+                        Fail("the database is not running, so the records it holds for "
+                             + string.Join(", ", legacySchemas)
+                             + " were left in place; if this stack keeps those records in the database, "
+                             + "the restored SQLite files will NOT be read");
+                    }
+                    else
+                    {
+                        var containers = new List<string>();
+                        foreach (var name in restoreSchemas) containers.Add(KnownServiceSchema(name).Container);
+                        foreach (var name in legacySchemas) containers.Add(KnownServiceSchema(name).Container);
+                        var stopped = new List<string>();
+                        bool stoppedOk = true;
+                        try { stopped = await StopServicesAsync(containers); }
+                        catch (Exception ex) { stoppedOk = false; Fail("stopping the services: " + ex.Message); }
+                        if (stoppedOk)
+                        {
+                            if (restoreSchemas.Count > 0)
+                            {
+                                try
+                                {
+                                    LastImportSetAside.AddRange(await RestoreServiceSchemasAsync(
+                                        Path.Combine(workDir, "files", SchemasEntry), restoreSchemas));
+                                }
+                                catch (Exception ex) { Fail(ex.Message); }
+                            }
+                            foreach (var name in legacySchemas)
+                            {
+                                try
+                                {
+                                    var aside = await SetServiceSchemaAsideAsync(name);
+                                    if (aside.Length > 0)
+                                        LastImportSetAside.Add($"schema {aside} in database {PostgresDb}");
+                                }
+                                catch (Exception ex) { Fail(ex.Message); }
+                            }
+                        }
+                        // Whatever was stopped is started again, also after a
+                        // failure half way.
+                        var startError = await StartServicesAsync(stopped);
+                        if (startError != null) Fail("starting the services again: " + startError);
                     }
                 }
 

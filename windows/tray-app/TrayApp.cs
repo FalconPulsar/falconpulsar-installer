@@ -459,6 +459,31 @@ namespace FalconPulsar.Tray
             string.Equals(EnvValue("FP_COPILOT_ENABLED")?.Trim(), "true",
                 StringComparison.OrdinalIgnoreCase);
 
+        // The database. A standard service on every install: the AI Engine
+        // keeps its record there.
+        private bool PostgresEnabled => true;
+
+        // Outside assistant service (compose profile "mcp"), on by default.
+        // "mcp" in COMPOSE_PROFILES is the switch compose reads; the installer
+        // keeps it in step with FP_MCP_ENABLED, and FP_MCP_ENABLED=false wins
+        // when the two disagree (same rule as fp's MCPEnabled).
+        private bool McpEnabled
+        {
+            get
+            {
+                var flag = (EnvValue("FP_MCP_ENABLED") ?? "").Trim(' ', '"', '\'');
+                if (string.Equals(flag, "false", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                var raw = (EnvValue("COMPOSE_PROFILES") ?? "").Trim('"', '\'');
+                foreach (var part in raw.Split(','))
+                {
+                    if (string.Equals(part.Trim(), "mcp", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                return false;
+            }
+        }
+
         // Automatic update *checking* opt-in: FP_UPDATE_CHECK_AUTO=true in
         // the stack .env means "check in the background"; absent or any
         // other value = OFF (the default). Checking never applies anything.
@@ -1742,6 +1767,8 @@ namespace FalconPulsar.Tray
                 var args = "--profile ai";
                 if (EngineEnabled) args += " --profile engine";
                 if (CopilotEnabled) args += " --profile copilot";
+                if (McpEnabled) args += " --profile mcp";
+                if (PostgresEnabled) args += " --profile postgres";
                 return args;
             }
         }
@@ -2770,18 +2797,31 @@ namespace FalconPulsar.Tray
             {
                 await ConfigBackup.ImportAsync(dlg.FileName, authed);
 
-                int failed = ConfigBackup.LastImportErrorCount;
-                if (failed > 0)
+                var dbProblems = ConfigBackup.LastImportDatabaseProblems;
+                int failed = ConfigBackup.LastImportErrorCount - dbProblems.Count;
+                // What the import renamed in the database instead of deleting.
+                var aside = ConfigBackup.LastImportSetAside;
+                string asideNote = aside.Count > 0
+                    ? "\n\nSet aside, not deleted (remove when satisfied):\n• " + string.Join("\n• ", aside)
+                    : "";
+                if (failed > 0 || dbProblems.Count > 0)
                 {
+                    var text = "";
+                    if (dbProblems.Count > 0)
+                        text += "The records the AI Engine and Command Center keep in the database were not fully restored:\n• "
+                                + string.Join("\n• ", dbProblems) + "\n\n";
+                    if (failed > 0)
+                        text += $"Some items were rejected by the server ({failed}) — for example a datasource or mapping — so those series may have no source. Check the Core logs (docker logs falconpulsar-core). ";
+                    text += "Your time-series data is intact. Restart the stack (Restart Stack) when done.";
                     MessageBox.Show(
-                        $"Some items were rejected by the server ({failed}) — for example a datasource or mapping — so those series may have no source. Your time-series data is intact. Check the Core logs (docker logs falconpulsar-core), then Restart Stack.",
+                        text + asideNote,
                         "Import completed with problems",
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
                 else
                 {
                     MessageBox.Show(
-                        "Restart the stack (Restart Stack) for all changes to take effect.",
+                        "Restart the stack (Restart Stack) for all changes to take effect." + asideNote,
                         "Import complete",
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }

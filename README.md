@@ -39,11 +39,13 @@ component live in those repositories and on
 | **AI Gateway** | `falconpulsar/ai-gateway` | 7436 (often bound to localhost; UI proxies) |
 | **AI Engine** | `falconpulsar/ai-engine` | 8085 (bound to localhost by default) — data in `$FP_HOME/ai-engine-data` |
 
-**Optional module** (opt-in during install on every platform):
+**Optional modules** (on by default on every platform; each can be turned off):
 
 | Module | Flag / profile | Default port | Notes |
 |--------|----------------|--------------|--------|
 | **Command Center** | `FP_COPILOT_ENABLED=true` → profile `copilot` | 8090 | Clean data; ops workspace |
+| **Outside assistant service** | On by default (profile `mcp`, not asked at install). To turn it off, set `FP_MCP_ENABLED=false` in `.env` and run `fp update --apply`; later upgrades leave it off | none (served at `/api/v1/ai/mcp` through the Web UI) | Lets outside assistants ask over MCP. None can connect until an administrator makes it a key in the Web UI. Holds no data credentials and no AI keys |
+| **Database** | Always (a standard service, not asked at install): the AI Gateway and the AI Engine keep their records there, and so does Command Center when it is on | none (reached only by the stack's services) | PostgreSQL with pgvector, for the data of the AI Gateway, the AI Engine and Command Center. Core keeps its own time-series store. Data is in the Docker volume `falconpulsar-postgres-data`; `fp backup` and `fp restore` include it |
 
 Install also asks **sign-in security**: local users (default), SSO later, or SSO
 now (Entra / Okta / generic OIDC). A **local break-glass admin** is always
@@ -65,7 +67,9 @@ use that component’s README (manual Docker and from-source steps):
 Compose file used by all platforms: [`shared/compose.yml`](shared/compose.yml).
 Important secrets (generated or preserved by install): `FP_API_KEY`,
 `FP_BACKUP_KEY` (`fp backup`'s key, which can run a Core backup and nothing
-else), `FP_BRIDGE_TOKEN`, `FP_GATEWAY_SECRET`, `FP_CONFIRM_SECRET`, and
+else), `FP_BRIDGE_TOKEN`, `FP_MCP_TOKEN` (outside assistant service to
+gateway; not a required secret), `FP_GATEWAY_SECRET`, `FP_CONFIRM_SECRET`, the database's four
+`FP_PG_*_PASSWORD` values (administrator and one per service), and
 `FP_REQUIRE_SECRETS=1` so the gateway refuses to start without encryption/bridge
 secrets in production.
 

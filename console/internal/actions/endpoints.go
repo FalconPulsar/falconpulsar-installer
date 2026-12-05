@@ -99,6 +99,47 @@ func CopilotEnabled() bool {
 	return strings.EqualFold(strings.TrimSpace(parseEnvFile()["FP_COPILOT_ENABLED"]), "true")
 }
 
+// MCPEnabled reports whether the outside assistant service is part of this
+// install's stack: "mcp" appears in the stack .env's COMPOSE_PROFILES list
+// (comma-separated, case-insensitive, quotes tolerated) and FP_MCP_ENABLED
+// is not "false". The service is on by default and the installer keeps the
+// two in step (an upgrade adds or removes the profile to follow
+// FP_MCP_ENABLED); when they disagree, FP_MCP_ENABLED=false wins.
+func MCPEnabled() bool {
+	env := parseEnvFile()
+	if mcpSwitchedOff(env["FP_MCP_ENABLED"]) {
+		return false
+	}
+	return profileListHas(env["COMPOSE_PROFILES"], "mcp")
+}
+
+// PostgresEnabled reports whether the database is part of this install's
+// stack. It always is: the AI Engine, which every install runs, keeps its
+// record there, and the service has no compose profile. Kept as a function
+// because callers read better asking it, and so that the one answer lives in
+// one place.
+func PostgresEnabled() bool {
+	return true
+}
+
+// mcpSwitchedOff reports whether a FP_MCP_ENABLED value turns the outside
+// assistant service off. Only "false" does (any case, spaces and quotes
+// ignored); absent or anything else means on. Matches fp_mcp_value_is_off
+// in shared/lib/common.sh.
+func mcpSwitchedOff(v string) bool {
+	return strings.EqualFold(strings.Trim(strings.TrimSpace(v), `"' `), "false")
+}
+
+// profileListHas reports whether a COMPOSE_PROFILES value names profile.
+func profileListHas(list, profile string) bool {
+	for _, p := range strings.Split(list, ",") {
+		if strings.EqualFold(strings.Trim(strings.TrimSpace(p), `"' `), profile) {
+			return true
+		}
+	}
+	return false
+}
+
 // NewAPIClient returns a REST client pointed at the local Core API,
 // honoring a port remap from .env. Prefer this over bare api.New(),
 // which can only assume the default port.

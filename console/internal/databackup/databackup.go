@@ -7,7 +7,7 @@
 //
 //	manifest.json                    what, when, from which versions
 //	config/{compose.yml,.env,gateway.yaml}
-//	gateway/*.db                     the AI Gateway's seven SQLite stores
+//	gateway/*.db                     the AI Gateway's SQLite stores (see targets)
 //	engine/db/fp-agentics.db         the Engine's one database
 //	engine/{agentspecs,workorders,outbox,replay,models}/… and engine/fleet-vitals.jsonl
 //	copilot/command-center.db
@@ -111,6 +111,16 @@ type Env struct {
 	// DockerOutput runs `docker exec <container> <argv…>` and returns its
 	// standard output; nil = real docker.
 	DockerOutput func(ctx context.Context, container string, argv []string) (string, error)
+	// PostgresEnabled says this stack runs the database: its .env holds the
+	// database's passwords. A backup then refuses to run while the database
+	// is stopped. A stack from before the database has none and is backed
+	// up without one.
+	PostgresEnabled bool
+	// DockerStream runs `docker exec [-i] <container> <argv…>` with stdin
+	// fed from the reader (nil = none) and standard output written to the
+	// writer; nil = real docker. For the database's dump, which is too
+	// large to hold in memory.
+	DockerStream func(ctx context.Context, container string, argv []string, stdin io.Reader, stdout io.Writer) error
 	// ContainerRunning reports whether the named container is up; nil = real docker.
 	ContainerRunning func(ctx context.Context, container string) bool
 	// StopCore stops Core's container for a cold copy, giving it time to
@@ -144,6 +154,10 @@ func targets(e Env) []target {
 			dbs: []string{
 				"conversations.db", "ssr.db", "user_memory.db", "ai_config.db",
 				"confirm_ids.db", "watches.db", "knowledge.db", "proposals.db",
+				// The keys given to outside assistants and the record of their
+				// calls (gateway outside_store.py). Without it a restore loses
+				// every key an administrator handed out.
+				"outside.db",
 			},
 			runner: func(cd, s, d string) []string { return pyVacuum("/app/data", s, d) },
 		},
@@ -284,6 +298,11 @@ func LoadEnv(home string) Env {
 		CoreURL:    "http://localhost:" + restPort,
 		BackupKey:  vals[BackupKeyEnv],
 		Owner:      owner,
+
+		// The installer writes the database's passwords when it adds the
+		// database. A stack from before has none, and no database to dump:
+		// the backup an upgrade takes first runs on exactly such a stack.
+		PostgresEnabled: vals["FP_PG_ADMIN_PASSWORD"] != "",
 	}
 }
 
@@ -401,6 +420,16 @@ func Backup(ctx context.Context, e Env, outPath string, opts BackupOptions) (man
 		man.Services = append(man.Services, t.name)
 		man.Semantics[t.name] = sem
 	}
+	// The database (compose profile "postgres"): a dump, not files.
+	if err := ctx.Err(); err != nil {
+		return man, fmt.Errorf("interrupted: %w", err)
+	}
+	if captured, err := backupPostgres(ctx, e, tw, filepath.Dir(outPath)); err != nil {
+		return man, fmt.Errorf("%s: %w", postgresService, err)
+	} else if captured {
+		man.Services = append(man.Services, postgresService)
+		man.Semantics[postgresService] = postgresSemantics
+	}
 	switch {
 	case core.Captured():
 		man.Services = append(man.Services, "core")
@@ -458,6 +487,30 @@ func Backup(ctx context.Context, e Env, outPath string, opts BackupOptions) (man
 	return man, nil
 }
 
+// makeStaging makes the folder the owning container writes its snapshots
+// into. When fp runs as root (an installer's upgrade, sudo fp update) the
+// container does not: the folder takes the owner of the data folder it is
+// in, or the container cannot write there. A link is refused: root would
+// change an owner through it.
+func makeStaging(staging, hostDir string) error {
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(staging)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a folder", staging)
+	}
+	if os.Geteuid() == 0 {
+		if uid, gid := ownerOf(hostDir); uid >= 0 {
+			_ = os.Lchown(staging, uid, gid)
+		}
+	}
+	return nil
+}
+
 func backupTarget(ctx context.Context, e Env, tw *tar.Writer, t target) (string, error) {
 	semantics := "cold-copy"
 	running := e.ContainerRunning(ctx, t.container)
@@ -465,7 +518,7 @@ func backupTarget(ctx context.Context, e Env, tw *tar.Writer, t target) (string,
 	staging := filepath.Join(t.hostDir, stagingDirName)
 	if running {
 		semantics = "point-in-time (VACUUM INTO in the owning container)"
-		if err := os.MkdirAll(staging, 0o755); err != nil {
+		if err := makeStaging(staging, t.hostDir); err != nil {
 			return semantics, err
 		}
 		defer os.RemoveAll(staging)

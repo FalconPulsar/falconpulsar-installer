@@ -42,7 +42,8 @@ reference, and a list of real-world gotchas that will save you hours.
 Depending on which pieces you touch, you'll need some of these installed:
 
 - **Bash 4.0+ and `shellcheck`** — for every `*.sh` file in the repo
-- **Go 1.22+** — for `console/` (the `fp` CLI) and `windows/fp-wrapper/`
+- **Go 1.26+** — for `console/` (the `fp` CLI) and `windows/fp-wrapper/`.
+  `console/go.mod` names the exact minimum.
 - **Swift toolchain (Xcode 15+)** — for `macos/installer-app/` and
   `macos/menu-bar-app/`. macOS only.
 - **.NET 8 SDK** — for `windows/tray-app/`. Works on any OS for builds;
@@ -71,15 +72,23 @@ CI runs the same commands on every push.
 ### Unit checks
 
 ```bash
+cd console && go test ./...                   # the fp CLI's logic
 cd macos/menu-bar-app && swift test           # the macOS menu-bar app's logic
 dotnet run --project windows/tests/<name>     # one Windows tray source file each
 ```
 
+CI runs the Go tests on every push (`fp-go-tests` in `lint.yml`), and the
+backup package once more as root, for the one restore test that needs it.
+The round trips against a real server stay out of both: they skip without
+`FP_E2E_BASE` or need the `e2e` build tag.
+
 The tray checks need no Windows: each compiles one Windows-Forms-free file
-from `windows/tray-app/`. The GNU `timeout` checks in `windows/tests/wsl-deadline`
+from `windows/tray-app/`. The `timeout` checks in `windows/tests/wsl-deadline`
 skip on macOS and Windows, so CI runs them on Linux (`tray-checks` in
-`lint.yml`), where a skip fails the job. On a machine with only a newer .NET
-runtime than the projects target, set `DOTNET_ROLL_FORWARD=Major`.
+`lint.yml`), where a skip fails the job. It runs them on Ubuntu 24.04 and on
+26.04, because their `timeout` is not the same program. On a machine with
+only a newer .NET runtime than the projects target, set
+`DOTNET_ROLL_FORWARD=Major`.
 
 ## Testing changes
 

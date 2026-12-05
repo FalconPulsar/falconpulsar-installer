@@ -82,6 +82,7 @@ func TestAllImplementationsKnowTheSameArchiveEntries(t *testing.T) {
 		"api/relationships.json",
 		"api/annotations.json",
 		"api/config-bundle.json",
+		"files/postgres-schemas.dump",
 	}
 	for name, src := range implementations(t) {
 		for _, e := range entries {
@@ -124,6 +125,22 @@ func TestAllImplementationsPreserveTheSameEnvKeys(t *testing.T) {
 		for _, key := range machineSpecificEnvKeys {
 			if !strings.Contains(src, key) {
 				t.Errorf("%s does not preserve %s from the target host on import", name, key)
+			}
+		}
+	}
+}
+
+// Portable secrets an older backup may lack must be kept from the target by
+// all three, or a restore on one platform leaves the outside assistant
+// service and ai-gateway without their shared token.
+func TestAllImplementationsKeepTheSameMissingSecrets(t *testing.T) {
+	for name, src := range implementations(t) {
+		if !strings.Contains(src, "eepIfMissingEnvKeys") {
+			t.Errorf("%s has no keep-if-missing list for restored .env secrets", name)
+		}
+		for _, key := range keepIfMissingEnvKeys {
+			if !strings.Contains(src, `"`+key+`"`) {
+				t.Errorf("%s does not keep %s from the target host when the backup lacks it", name, key)
 			}
 		}
 	}
@@ -216,6 +233,33 @@ func TestAllImplementationsReportAnIncompleteExport(t *testing.T) {
 		lower := strings.ToLower(src)
 		if !strings.Contains(lower, "incomplete") {
 			t.Errorf("%s has no notion of an incomplete export — a backup missing whole sections would report success", name)
+		}
+	}
+}
+
+// The records the services keep in the database travel as one dump of whole
+// schemas. Every implementation must write and read the manifest field that
+// names them, set what is in place aside instead of dropping it, load only the
+// named schemas in one transaction, and handle a backup from before the move
+// (a SQLite file, no dump) for both services.
+func TestAllImplementationsHandleTheDatabaseSchemas(t *testing.T) {
+	needles := []string{
+		"database_schemas",
+		"_pre_restore_",
+		"--format=custom",
+		"--exclude-table-data=engine.catalog_*",
+		"--exit-on-error",
+		"--single-transaction",
+		"db_fp-agentics.db",
+		"command-center.db",
+		"falconpulsar-ai-engine",
+		"falconpulsar-copilot",
+	}
+	for name, src := range implementations(t) {
+		for _, n := range needles {
+			if !strings.Contains(src, n) {
+				t.Errorf("%s does not mention %q — its handling of the records in the database differs from the others", name, n)
+			}
 		}
 	}
 }

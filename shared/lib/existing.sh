@@ -96,7 +96,7 @@ fp_detect_existing_install() {
 # "container name is already in use" — while a project-scoped `compose down`
 # cannot see it. Its omission is exactly what let that orphan slip past phantom
 # detection and break the upgrade.
-FP_RESERVED_CONTAINER_NAMES="falconpulsar-core falconpulsar-ui falconpulsar-ai-gateway falconpulsar-ai-engine falconpulsar-copilot"
+FP_RESERVED_CONTAINER_NAMES="falconpulsar-core falconpulsar-ui falconpulsar-ai-gateway falconpulsar-ai-engine falconpulsar-copilot falconpulsar-mcp falconpulsar-postgres"
 
 FP_PHANTOM_CONTAINERS=()
 fp_detect_phantom_containers() {
@@ -322,7 +322,7 @@ fp_apply_existing_action() {
                 # pre-mandatory-gateway stacks, "engine" for the optional
                 # ai-engine (without it the engine is left Up, stranding the
                 # network and blocking the recreate below).
-                ( cd "$home" && docker compose --profile ai --profile engine --profile copilot down 2>/dev/null ) || true
+                ( cd "$home" && docker compose --profile ai --profile engine --profile copilot --profile mcp --profile postgres down 2>/dev/null ) || true
             fi
             ;;
         fresh)
@@ -330,7 +330,7 @@ fp_apply_existing_action() {
             if [ -f "${home}/compose.yml" ]; then
                 # --profile ai --profile engine: see the reinstall note above —
                 # both profiles so the ai-engine is torn down too.
-                ( cd "$home" && docker compose --profile ai --profile engine --profile copilot down --remove-orphans --volumes 2>/dev/null ) || true
+                ( cd "$home" && docker compose --profile ai --profile engine --profile copilot --profile mcp --profile postgres down --remove-orphans --volumes 2>/dev/null ) || true
             fi
             # Best-effort image + orphan volume cleanup.
             # Image removal is gated by FP_REMOVE_CACHED_IMAGES so the user
@@ -474,6 +474,250 @@ fp_core_upgrade_preflight() {
         --entrypoint sh "$image" -s -- /data < "$script"
 }
 
+# ── The move of the services' records into the database ────────────────────
+# The AI Gateway, the AI Engine and Command Center kept their records in
+# SQLite files. On their first start with the database each one copies its
+# files into it and renames them <name>.migrated-<UTC time>. The two functions
+# below are the installer's part: a backup before that first start, and the
+# files put back under their own names if the upgrade then fails.
+
+# _fp_env_value <env-file> <key>: the last value of a key, or nothing.
+_fp_env_value() {
+    [ -f "$1" ] || return 0
+    sed -n "s/^$2=//p" "$1" | tail -n1
+}
+
+# _fp_legacy_store_paths <home>: the path of every file a service copies into
+# the database, one a line, whether it exists or not.
+_fp_legacy_store_paths() {
+    local home="$1" env_file="$1/.env" data_dir gw_dir eng_dir cop_dir name
+    data_dir="$(_fp_env_value "$env_file" FP_DATA_DIR)"
+    gw_dir="$(_fp_env_value "$env_file" FP_GATEWAY_DATA_DIR)"
+    eng_dir="$(_fp_env_value "$env_file" FP_ENGINE_DATA_DIR)"
+    cop_dir="$(_fp_env_value "$env_file" FP_COPILOT_DATA_DIR)"
+    if [ -z "$gw_dir" ] && [ -n "$data_dir" ]; then gw_dir="${data_dir}/../ai-gateway-data"; fi
+    if [ -z "$eng_dir" ] && [ -n "$data_dir" ]; then eng_dir="${data_dir}/../ai-engine-data"; fi
+    [ -n "$cop_dir" ] || cop_dir="${home}/copilot-data"
+    # Shown to the operator: /stack/data/../ai-gateway-data reads better whole.
+    if [ -d "$gw_dir" ]; then gw_dir="$(cd "$gw_dir" && pwd)"; fi
+    if [ -d "$eng_dir" ]; then eng_dir="$(cd "$eng_dir" && pwd)"; fi
+    if [ -n "$gw_dir" ]; then
+        for name in ai_config confirm_ids conversations knowledge outside proposals ssr user_memory watches; do
+            printf '%s\n' "${gw_dir}/${name}.db"
+        done
+    fi
+    if [ -n "$eng_dir" ]; then printf '%s\n' "${eng_dir}/db/fp-agentics.db"; fi
+    printf '%s\n' "${cop_dir}/command-center.db"
+}
+
+# _fp_database_move_pending <home>: 0 when at least one of those files is
+# still there under its own name, so a service has a copy to make.
+_fp_database_move_pending() {
+    local path
+    while IFS= read -r path; do
+        if [ -f "$path" ]; then return 0; fi
+    done <<EOF_PATHS
+$(_fp_legacy_store_paths "$1")
+EOF_PATHS
+    return 1
+}
+
+# _fp_as_stack_owner <home> <command…>
+#   Runs the command as the account that owns the stack when the upgrade is
+#   elevated, and as it is otherwise. The backup has each service write a
+#   snapshot into its own data folder; a folder root made there is one the
+#   service, which is not root, cannot write into (Linux; a first upgrade
+#   to the database failed on exactly that). Sets _FP_STACK_OWNER to the
+#   account, or to "" when the command ran as the caller.
+_fp_as_stack_owner() {
+    local home="$1" owner="" ohome=""
+    shift
+    _FP_STACK_OWNER=""
+    if [ "$(id -u)" = "0" ]; then
+        owner=$(stat -c '%U' "${home}/compose.yml" 2>/dev/null || stat -f '%Su' "${home}/compose.yml" 2>/dev/null || echo "")
+    fi
+    case "$owner" in
+        ""|root|UNKNOWN) "$@"; return ;;
+    esac
+    ohome=$(getent passwd "$owner" 2>/dev/null | cut -d: -f6 || true)
+    if command -v runuser >/dev/null 2>&1; then
+        _FP_STACK_OWNER="$owner"
+        runuser -u "$owner" -- env HOME="${ohome:-$home}" "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        _FP_STACK_OWNER="$owner"
+        sudo -n -H -u "$owner" -- "$@"
+    else
+        "$@"
+    fi
+}
+
+# fp_backup_before_database_move <home>
+# Before the services' first start with the database: one archive of their
+# records and the stack's settings, made by the installed fp while the stack
+# still runs the version it has. Core's data is left out: this upgrade does
+# not touch it. Returns 1, and the upgrade stops with nothing changed, when
+# the archive cannot be made. An installation with no file left to copy is
+# passed over. FP_SKIP_DATABASE_MOVE_BACKUP=1 is for an operator who already
+# holds a copy of the stack folder.
+_FP_DB_MOVE_BACKUP=""
+fp_backup_before_database_move() {
+    local home="$1" fp_bin="$1/bin/fp" out owner
+    _FP_DB_MOVE_BACKUP=""
+    _fp_database_move_pending "$home" || return 0
+    if [ "${FP_SKIP_DATABASE_MOVE_BACKUP:-}" = "1" ]; then
+        log_warn "FP_SKIP_DATABASE_MOVE_BACKUP=1: no backup is made before the services' records move into the database"
+        return 0
+    fi
+    log_step "Upgrade in place: backing up the services' records before they move into the database"
+    if [ ! -x "$fp_bin" ]; then
+        log_error "This upgrade moves the records of the AI Gateway, the AI Engine and Command Center into the database, and takes a backup first."
+        log_error "${fp_bin} is missing, so the backup cannot be made. Nothing was changed."
+        log_error "Copy the folder ${home} somewhere safe, then run the upgrade again with FP_SKIP_DATABASE_MOVE_BACKUP=1."
+        return 1
+    fi
+    mkdir -p "${home}/backups" || { log_error "could not create ${home}/backups. Nothing was changed."; return 1; }
+    # An elevated upgrade must not write, or change an owner, through a link.
+    if [ -L "${home}/backups" ] || [ ! -d "${home}/backups" ]; then
+        log_error "${home}/backups is not a folder. Nothing was changed."
+        return 1
+    fi
+    owner=$(stat -c '%U:%G' "${home}/compose.yml" 2>/dev/null || stat -f '%Su:%Sg' "${home}/compose.yml" 2>/dev/null || echo "")
+    # The stack's owner writes the backup, so the folder is theirs first.
+    if [ -n "$owner" ]; then chown -h "$owner" "${home}/backups" 2>/dev/null || true; fi
+    out="${home}/backups/before-database-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+    local made=0
+    if _fp_as_stack_owner "$home" env FP_HOME="$home" "$fp_bin" backup --skip-core "$out" </dev/null && [ -s "$out" ]; then
+        made=1
+    elif [ -n "${_FP_STACK_OWNER:-}" ]; then
+        # The owner may have no access to Docker (a stack run by root alone).
+        log_warn "the backup could not be made as ${_FP_STACK_OWNER}; trying as $(id -un)"
+        rm -f "$out" 2>/dev/null || true
+        if FP_HOME="$home" "$fp_bin" backup --skip-core "$out" </dev/null && [ -s "$out" ]; then made=1; fi
+    fi
+    if [ "$made" != "1" ]; then
+        rm -f "$out" 2>/dev/null || true
+        log_error "The backup before the move into the database failed (see above). Nothing was changed."
+        log_error "The services must be running for it: check with ${fp_bin} status, then run the upgrade again."
+        log_error "If you already hold a copy of ${home}, run the upgrade again with FP_SKIP_DATABASE_MOVE_BACKUP=1."
+        return 1
+    fi
+    # The archive holds .env: readable by the stack's owner only.
+    chmod 0600 "$out" 2>/dev/null || true
+    if [ -n "$owner" ]; then chown -h "$owner" "$out" 2>/dev/null || true; fi
+    _FP_DB_MOVE_BACKUP="$out"
+    log_success "backup written: ${out}"
+    return 0
+}
+
+# _fp_database_copies: asks the running database which services already have
+# a record in it. Prints "engine|<tables with rows>", "copilot|<tables with
+# rows>" and one "gateway|<file name>" for each file the AI Gateway copied.
+# The rule is each service's own: the Engine and Command Center copy only
+# into a record with no row in it, and the Gateway keeps the names of the
+# files it copied. Fails when the database cannot be asked.
+_fp_database_copies() {
+    docker exec -i falconpulsar-postgres psql -U postgres -d falconpulsar -At -v ON_ERROR_STOP=1 <<'EOF_SQL'
+select 'engine|'||count(*) from pg_tables t where schemaname='engine' and (xpath('//c/text()', query_to_xml(format('select 1 as c from %I.%I limit 1', schemaname, tablename), false, false, '')))[1] is not null;
+select 'copilot|'||count(*) from pg_tables t where schemaname='copilot' and (xpath('//c/text()', query_to_xml(format('select 1 as c from %I.%I limit 1', schemaname, tablename), false, false, '')))[1] is not null;
+select 'gateway|'||x::text from pg_tables t, unnest(xpath('//name/text()', query_to_xml(format('select name from %I.%I', schemaname, tablename), false, false, ''))) x where tablename='fp_imported_files' and schemaname in ('gateway','gateway_history');
+EOF_SQL
+}
+
+# fp_check_second_database_move <home> <compose profile flags>
+# A second attempt: a service's file is there under its own name AND the
+# database already holds that service's record, from an upgrade that failed or
+# was undone. The service would use the record in the database and leave the
+# file alone, so whatever was done with the previous version since then would
+# stay behind without a word. The upgrade stops here, before a service is
+# changed, and names the files. FP_DATABASE_MOVE=use-database goes on.
+# Returns 0 to go on, 1 to stop. Does nothing when the database has no volume
+# yet: nothing can have been copied into it.
+fp_check_second_database_move() {
+    local home="$1" profiles="${2:-}" path copies line found=""
+    _fp_database_move_pending "$home" || return 0
+    docker volume inspect falconpulsar-postgres-data >/dev/null 2>&1 || return 0
+    # The database alone is started, to be asked. The services are untouched.
+    # shellcheck disable=SC2086  # word-splitting of the flag list is intended
+    if ! ( cd "$home" && docker compose $profiles up -d postgres ) >/dev/null 2>&1 \
+       || ! fp_wait_upgrade_container falconpulsar-postgres; then
+        log_error "The database did not start, so the upgrade cannot tell whether it already holds the services' records. No service was changed."
+        return 1
+    fi
+    if ! copies="$(_fp_database_copies 2>/dev/null)"; then
+        log_error "The database could not be asked whether it already holds the services' records. No service was changed."
+        return 1
+    fi
+    while IFS= read -r path; do
+        [ -f "$path" ] || continue
+        case "$path" in
+            */db/fp-agentics.db) line="$(printf '%s\n' "$copies" | sed -n 's/^engine|//p' | head -n1)"
+                if [ "${line:-0}" -gt 0 ] 2>/dev/null; then found="${found}${path}"$'\n'; fi ;;
+            */command-center.db) line="$(printf '%s\n' "$copies" | sed -n 's/^copilot|//p' | head -n1)"
+                if [ "${line:-0}" -gt 0 ] 2>/dev/null; then found="${found}${path}"$'\n'; fi ;;
+            *)  if printf '%s\n' "$copies" | grep -qxF "gateway|${path##*/}"; then found="${found}${path}"$'\n'; fi ;;
+        esac
+    done <<EOF_PATHS
+$(_fp_legacy_store_paths "$home")
+EOF_PATHS
+    [ -n "$found" ] || return 0
+    if [ "${FP_DATABASE_MOVE:-}" = "use-database" ]; then
+        log_warn "FP_DATABASE_MOVE=use-database: the record in the database is used. These files stay where they are and are not read:"
+        printf '%s' "$found" | while IFS= read -r path; do log_warn "  ${path}"; done
+        return 0
+    fi
+    log_error "The database already holds a copy of these records, from an earlier upgrade, and the files are here too:"
+    printf '%s' "$found" | while IFS= read -r path; do log_error "  ${path}"; done
+    log_error "The services would use the copy in the database and leave these files alone: anything done with the previous version since that upgrade would stay behind."
+    log_error "No service was changed. To go on with the copy in the database, run the upgrade again with FP_DATABASE_MOVE=use-database."
+    log_error "This installer does not replace the copy in the database with the files."
+    return 1
+}
+
+# fp_restore_legacy_store_files <home> <since>
+# Puts back, under its own name, each file a service renamed at or after
+# <since> (a UTC time written like the one in the name: 20261204T124033Z), with
+# the journal that was renamed beside it. A file that is there under its own
+# name is never replaced. Prints how many files it put back.
+fp_restore_legacy_store_files() {
+    local home="$1" since="$2" path kept stamp rest count=0
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        [ -e "$path" ] && continue
+        for kept in "${path}".migrated-*; do
+            [ -f "$kept" ] || continue
+            rest="${kept#"${path}.migrated-"}"
+            stamp="${rest%%-*}"
+            # Same length and letters: comparing the text compares the times.
+            if [ "${#stamp}" -ne "${#since}" ] || [[ "$stamp" < "$since" ]]; then continue; fi
+            rest="${rest#"$stamp"}"
+            if [ -e "${path}${rest}" ]; then continue; fi
+            if mv "$kept" "${path}${rest}"; then count=$((count + 1)); fi
+        done
+    done <<EOF_PATHS
+$(_fp_legacy_store_paths "$home")
+EOF_PATHS
+    printf '%s\n' "$count"
+}
+
+# fp_database_move_failed <home>
+# Called when the upgrade fails after the services were started with the
+# database for the first time. Does nothing on any other upgrade.
+_FP_DB_MOVE_SINCE=""
+fp_database_move_failed() {
+    local home="$1" since="$_FP_DB_MOVE_SINCE" count
+    [ -n "$since" ] || return 0
+    _FP_DB_MOVE_SINCE=""
+    count="$(fp_restore_legacy_store_files "$home" "$since")"
+    if [ "${count:-0}" -gt 0 ]; then
+        log_warn "The upgrade failed after the services' records were copied into the database."
+        log_warn "${count} file(s) are back under their own names, as the previous version reads them."
+        log_warn "The copy in the database is kept. A service that finds its record there uses it and leaves its file alone."
+    fi
+    if [ -n "$_FP_DB_MOVE_BACKUP" ]; then
+        log_warn "The backup made before the move: ${_FP_DB_MOVE_BACKUP} (restore with: fp restore <file>)"
+    fi
+}
+
 # Upgrade fast-path: migrate the stack configuration, check compatibility,
 # then pull/recreate and verify. Returns 0 on success, 1 if not applicable,
 # and 2 on failure. A failure must never fall through into reinstall.
@@ -493,6 +737,16 @@ fp_core_upgrade_preflight() {
 # `fp_registry_ensure_access` first the operator gets the same auth UX
 # they had at install time.
 fp_try_upgrade_fastpath() {
+    local rc=0
+    _FP_DB_MOVE_SINCE=""
+    _fp_upgrade_fastpath_run "$@" || rc=$?
+    # A failure after the services' first start with the database: their
+    # files go back under their own names (nothing happens otherwise).
+    if [ "$rc" -eq 2 ]; then fp_database_move_failed "$1"; fi
+    return "$rc"
+}
+
+_fp_upgrade_fastpath_run() {
     local home="$1"
     if [ "${FP_INSTALL_ACTION:-}" != "upgrade" ]; then return 1; fi
     # An unfinished fp rollback keeps compose.yml off its path on purpose. The
@@ -515,6 +769,13 @@ fp_try_upgrade_fastpath() {
             return 2
         fi
     fi
+
+    # Before anything is changed: when the services still keep their records
+    # in files, this upgrade moves them into the database, and a backup is
+    # taken first, with the stack as it runs now. No backup, no upgrade.
+    local db_move_pending=0
+    if _fp_database_move_pending "$home"; then db_move_pending=1; fi
+    fp_backup_before_database_move "$home" || return 2
 
     # ── Stack-file migration ────────────────────────────────────────────
     # compose.yml and nginx.conf are product-managed: re-copy the bundled
@@ -586,7 +847,7 @@ fp_try_upgrade_fastpath() {
 
     # ── .env migration ──────────────────────────────────────────────────
     # The existing .env is edited in place, never rewritten, so secrets
-    # (FP_API_KEY / FP_GATEWAY_SECRET / FP_BRIDGE_TOKEN) always carry
+    # (FP_API_KEY / FP_GATEWAY_SECRET / FP_BRIDGE_TOKEN / FP_MCP_TOKEN) always carry
     # forward. Only missing pieces are provisioned.
     if [ -f "${home}/.env" ]; then
         # Legacy .env compat: scrub FP_AI_GATEWAY_ENABLED=false left by
@@ -629,6 +890,29 @@ fp_try_upgrade_fastpath() {
             printf 'FP_BRIDGE_TOKEN=%s\n' "$bridge_token" >> "${home}/.env"
             log_info "generated FP_BRIDGE_TOKEN (32 random bytes, hex)"
         fi
+        # C7.2: the outside assistant service's secret with the gateway.
+        # Minted only when absent, like the bridge token, and before the
+        # service is switched on below; kept even when FP_MCP_ENABLED=false.
+        if ! grep -q '^FP_MCP_TOKEN=.' "${home}/.env"; then
+            local mcp_token
+            if command -v openssl >/dev/null 2>&1; then
+                mcp_token="$(openssl rand -hex 32)"
+            else
+                mcp_token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+            fi
+            printf 'FP_MCP_TOKEN=%s\n' "$mcp_token" >> "${home}/.env"
+            log_info "generated FP_MCP_TOKEN (32 random bytes, hex)"
+        fi
+        # The outside assistant service is on by default: an .env without
+        # FP_MCP_ENABLED gets it set true, and "mcp" in COMPOSE_PROFILES is
+        # made to follow it (added when on, removed when
+        # FP_MCP_ENABLED=false). The profile list built below then starts or
+        # leaves out the container to match.
+        fp_migrate_mcp_setting "${home}/.env"
+        # The database's passwords: minted when absent, so an install made
+        # before the database was a standard service has them before the
+        # stack is brought up. Never replaced (see common.sh).
+        fp_ensure_pg_passwords "${home}/.env"
         if ! grep -q '^FP_CONFIRM_SECRET=.' "${home}/.env"; then
             local confirm_secret
             if command -v openssl >/dev/null 2>&1; then
@@ -774,6 +1058,24 @@ fp_try_upgrade_fastpath() {
     if grep -q '^FP_COPILOT_ENABLED=true' "${home}/.env" 2>/dev/null; then
         _fp_profiles="${_fp_profiles} --profile copilot"
     fi
+    # The outside assistant service is on when "mcp" is in the .env's
+    # COMPOSE_PROFILES, which the migration above keeps in step with
+    # FP_MCP_ENABLED. Same reason as copilot above.
+    # The database has no profile: it is a standard service.
+    if fp_env_has_profile "${home}/.env" mcp; then
+        _fp_profiles="${_fp_profiles} --profile mcp"
+    elif cd "$home" 2>/dev/null; then
+        # Turned off (FP_MCP_ENABLED=false): an `up -d` without the profile
+        # leaves a running container alone, so stop and remove it here.
+        if [ -n "$(docker ps -aq --filter 'name=^falconpulsar-mcp$' 2>/dev/null)" ]; then
+            if docker compose --profile mcp rm -sf mcp >/dev/null 2>&1; then
+                log_info "stopped and removed falconpulsar-mcp (FP_MCP_ENABLED=false)"
+            else
+                log_warn "could not remove falconpulsar-mcp — remove it with: docker rm -f falconpulsar-mcp"
+            fi
+        fi
+        cd - >/dev/null 2>&1 || true
+    fi
     if cd "$home" 2>/dev/null; then
         # shellcheck disable=SC2086  # word-splitting of the flag list is intended
         for svc in $(docker compose $_fp_profiles config --services 2>/dev/null); do
@@ -795,7 +1097,16 @@ fp_try_upgrade_fastpath() {
     fi
     log_step "Upgrade in place: checking Core storage compatibility"
     fp_core_upgrade_preflight "$home" || return 2
+    # A second attempt is stopped here: the stack files and images are
+    # refreshed, no service is changed yet.
+    # shellcheck disable=SC2086
+    if [ "$db_move_pending" = "1" ]; then
+        fp_check_second_database_move "$home" "$_fp_profiles" || return 2
+    fi
     log_step "Upgrade in place: recreating containers"
+    # From here a service may copy its files into the database and rename
+    # them: remember the time, to put back the ones renamed after it.
+    if [ "$db_move_pending" = "1" ]; then _FP_DB_MOVE_SINCE="$(date -u +%Y%m%dT%H%M%SZ)"; fi
     # shellcheck disable=SC2086
     ( cd "$home" && docker compose $_fp_profiles up -d ) || return 2
 
@@ -926,8 +1237,10 @@ fp_try_upgrade_fastpath() {
     fi
     gw_port="${gw_port:-${FP_GATEWAY_PORT:-7436}}"
     if declare -f fp_wait_for_gateway_ready >/dev/null 2>&1; then
-        fp_wait_for_gateway_ready "${gw_port}" || \
+        if ! fp_wait_for_gateway_ready "${gw_port}"; then
+            fp_database_move_failed "$home"
             die "the AI Gateway did not become healthy — inspect: docker logs falconpulsar-ai-gateway"
+        fi
     fi
     # Wipe the image's self-seeded provider/model catalog ONLY when this
     # run's mint created a brand-new gateway database. A re-mint over an
@@ -941,14 +1254,22 @@ fp_try_upgrade_fastpath() {
 
     # Check the full enabled stack after credential bootstrap. A failed Core,
     # UI, Engine or Command Center must not be reported as a successful update.
-    local upgraded_services upgraded_container
+    local upgraded_services upgraded_container upgraded_wait
     # shellcheck disable=SC2086
     upgraded_services=$(cd "$home" && docker compose $_fp_profiles config --services) || return 2
     for svc in $upgraded_services; do
         # shellcheck disable=SC2086
         upgraded_container=$(cd "$home" && docker compose $_fp_profiles ps -a -q "$svc") || return 2
         [ -n "$upgraded_container" ] || { log_error "No upgraded container for ${svc}"; return 2; }
-        fp_wait_upgrade_container "$upgraded_container" || return 2
+        # The services that keep their record in the database copy their
+        # earlier SQLite files into it on the first start after the move,
+        # before they answer: minutes on a site with years of history. The
+        # wait still ends at once on healthy, unhealthy or a restart loop.
+        case "$svc" in
+            ai-gateway|ai-engine|copilot) upgraded_wait=450 ;;  # 15 minutes
+            *) upgraded_wait=90 ;;
+        esac
+        fp_wait_upgrade_container "$upgraded_container" "$upgraded_wait" || return 2
     done
 
     # Post-upgrade cleanup: remove each snapshotted previous image ID that

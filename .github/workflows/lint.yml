@@ -141,6 +141,24 @@ jobs:
           FP_UID=1000 \
           FP_GID=1000 \
           docker compose config >/dev/null
+          # The optional outside assistant service (profile "mcp") must
+          # parse too, and the default model must not contain it.
+          FP_ADMIN_PASS=ci-validation \
+          FP_DATA_DIR=/tmp/fp-ci \
+          FP_UID=1000 \
+          FP_GID=1000 \
+          docker compose --profile mcp config >/dev/null
+          FP_DATA_DIR=/tmp/fp-ci FP_UID=1000 FP_GID=1000 \
+            docker compose config --services | grep -qx mcp && \
+            { echo "mcp must stay behind its profile"; exit 1; }
+          FP_DATA_DIR=/tmp/fp-ci FP_UID=1000 FP_GID=1000 \
+            docker compose --profile mcp config --services | grep -qx mcp
+          # The database is a standard service: the AI Engine, which every
+          # install runs, keeps its record there. It must be in the stack
+          # with no profile named.
+          FP_DATA_DIR=/tmp/fp-ci FP_UID=1000 FP_GID=1000 \
+            docker compose config --services | grep -qx postgres || \
+            { echo "postgres must be a standard service (no profile)"; exit 1; }
 
   version-sync:
     name: version sites match VERSION
@@ -206,7 +224,17 @@ jobs:
 
   tray-checks:
     name: Windows tray checks (.NET on Linux)
-    runs-on: ubuntu-latest
+    # On two Ubuntus, named and not ubuntu-latest, because their `timeout`
+    # differs and the tray's Linux-side deadline (WslCommand) stands on it.
+    # 24.04 has GNU's, as the distro the installer sets up does. 26.04 has
+    # the uutils one, which a distro the installer accepts can have too: its
+    # SIGKILL reaches the command but not what the command started
+    # (uutils/coreutils#15768), and wsl-deadline says so as a known gap.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -218,7 +246,7 @@ jobs:
       - name: Run the tray's standalone checks
         # Each project compiles one Windows-Forms-free tray source file and
         # checks it; they only ever ran by hand. wsl-deadline is why they run
-        # on LINUX: its GNU `timeout` checks (the Linux side of a WSL command
+        # on LINUX: its `timeout` checks (the Linux side of a WSL command
         # ends a hung docker client before the Windows deadline) skip on macOS
         # and Windows, so this is the one place they prove anything, and a
         # skip here is a failure.
@@ -272,6 +300,62 @@ jobs:
             exit 1
           fi
           echo "notices match the linked set ($(wc -l < /tmp/linked-sorted.txt) modules)"
+
+  fp-go-tests:
+    name: fp Go tests (vet + test)
+    runs-on: ubuntu-latest
+    env:
+      # As fp is built (build-fp.yml): no cgo.
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          # The version line the fp binaries are built with (build-fp.yml).
+          go-version: '1.26'
+          cache-dependency-path: console/go.sum
+
+      - name: go vet, for every system fp is built for
+        # go vet reads the files of one system at a time, and fp has
+        # Windows-only and non-Linux files (internal/databackup). Vetting
+        # for Linux alone would never look at them.
+        working-directory: console
+        run: |
+          set -euo pipefail
+          for os in linux darwin windows; do
+            echo "go vet, GOOS=$os"
+            GOOS=$os go vet ./...
+          done
+
+      - name: go test
+        # The build workflows only prove that fp compiles: until this job,
+        # its tests ran when someone remembered to run them. -count=1 runs
+        # them every time instead of trusting a cached result.
+        #
+        # The round trips against a real server stay out: they skip without
+        # FP_E2E_BASE (internal/configbackup) or need the e2e build tag
+        # (internal/databackup).
+        working-directory: console
+        run: go test -count=1 ./...
+
+      - name: go test again, the backup package as root
+        # One restore test runs only as root (restored files must go to the
+        # user the services run as, not to root) and skips otherwise. The
+        # test binary is built as the runner's user and only run under sudo,
+        # so nothing in the Go caches ends up owned by root.
+        working-directory: console/internal/databackup
+        run: |
+          set -euo pipefail
+          go test -c -o "$RUNNER_TEMP/databackup.test" .
+          sudo "$RUNNER_TEMP/databackup.test"
+
+      - name: go vet, the Windows fp.exe wrapper
+        # A module of its own (windows/fp-wrapper) with no tests: vet is
+        # what there is to run.
+        working-directory: windows/fp-wrapper
+        run: GOOS=windows GOARCH=amd64 go vet ./...
 
   icon-sync:
     name: icon sites match icons.def
