@@ -854,13 +854,22 @@ fp_try_upgrade_fastpath() {
 # (full, images, off) is fp's own switch and is honoured by fp.
 _fp_rollback_capable_fp() {
     local home="$1" candidate
-    for candidate in "${FP_LOCAL_FP_BINARY:-}" "${home}/bin/fp"; do
-        [ -n "$candidate" ] && [ -x "$candidate" ] || continue
-        if "$candidate" rollback --help 2>/dev/null | grep -q -- '--take'; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
+    # The installer may run as root, and the fp in the stack's folder belongs
+    # to the stack's owner, who can replace it: that one is only ever run as
+    # its owner, never as root. The fp this installer brought is the
+    # installer's own and may run as the caller.
+    candidate="${FP_LOCAL_FP_BINARY:-}"
+    if [ -n "$candidate" ] && [ -x "$candidate" ] \
+        && "$candidate" rollback --help 2>/dev/null | grep -q -- '--take'; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    candidate="${home}/bin/fp"
+    if [ -x "$candidate" ] \
+        && _fp_as_stack_owner "$home" "$candidate" rollback --help 2>/dev/null | grep -q -- '--take'; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
     return 1
 }
 
@@ -880,8 +889,11 @@ fp_take_rollback_point() {
     # As the stack's owner: the point's files must be the owner's, and the
     # backup's snapshots are written by the services' own user.
     if ! _fp_as_stack_owner "$home" env FP_HOME="$home" "$fp_bin" rollback --take --best-effort; then
-        # The owner may not be allowed to use Docker; the caller is.
-        if [ -n "$_FP_STACK_OWNER" ] && env FP_HOME="$home" "$fp_bin" rollback --take --best-effort; then
+        # The owner may not be allowed to use Docker; the caller is. Only the
+        # fp this installer brought runs as the caller: the one in the stack's
+        # folder is its owner's to replace, and is not run as root.
+        if [ -n "$_FP_STACK_OWNER" ] && [ "$fp_bin" = "${FP_LOCAL_FP_BINARY:-}" ] \
+            && env FP_HOME="$home" "$fp_bin" rollback --take --best-effort; then
             log_warn "the rollback point was taken as $(id -un), not as ${_FP_STACK_OWNER}"
             _FP_ROLLBACK_FP="$fp_bin"
             return 0
