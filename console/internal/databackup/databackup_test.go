@@ -7,6 +7,8 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -269,5 +271,68 @@ func TestLoadEnvDefaults(t *testing.T) {
 	}
 	if e.CoreDir != filepath.Join(home, "data") {
 		t.Errorf("core dir wrong: %s", e.CoreDir)
+	}
+}
+
+// InspectArchive is what stands between a damaged archive and a stopped stack.
+func TestInspectArchiveReadsToTheEnd(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.tar.gz")
+	f, err := os.Create(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	add := func(name string, body []byte) {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(body))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := make([]byte, 1<<20)
+	if _, err := rand.Read(body); err != nil {
+		t.Fatal(err)
+	}
+	add("gateway/ai_config.db", body)
+	add("core/fp_database.hdr", []byte("hdr"))
+	mb, _ := json.Marshal(Manifest{Kind: manifestKind, Version: manifestVersion, Services: []string{"gateway", "core"}})
+	add("manifest.json", mb)
+	tw.Close()
+	gz.Close()
+	f.Close()
+
+	info, err := InspectArchive(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.ServiceBytes["gateway"] != 1<<20 || info.ServiceBytes["core"] != 3 {
+		t.Errorf("sizes = %v", info.ServiceBytes)
+	}
+
+	data, err := os.ReadFile(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := filepath.Join(dir, "cut.tar.gz")
+	if err := os.WriteFile(cut, data[:len(data)/2], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectArchive(cut); err == nil {
+		t.Error("a truncated archive passed")
+	}
+
+	// One flipped byte in the middle: gzip's checksum at the end must catch it,
+	// which reading only as far as the manifest would not always.
+	flipped := append([]byte{}, data...)
+	flipped[len(flipped)/2] ^= 0xFF
+	bad := filepath.Join(dir, "flipped.tar.gz")
+	if err := os.WriteFile(bad, flipped, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectArchive(bad); err == nil {
+		t.Error("a corrupted archive passed")
 	}
 }

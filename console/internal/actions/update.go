@@ -213,6 +213,14 @@ func copilotInStack() bool {
 // than going all-or-nothing. The host-component probe is equally
 // non-fatal (see checkHostComponents).
 func CheckUpdates(ctx context.Context, fpVersion string) UpdateCheckResult {
+	out := CheckImageUpdates(ctx)
+	checkHostComponents(ctx, fpVersion, &out)
+	return out
+}
+
+// CheckImageUpdates is the image half of CheckUpdates: registry digests only,
+// no host-component probe.
+func CheckImageUpdates(ctx context.Context) UpdateCheckResult {
 	registry := envFromDotEnv("FP_REGISTRY")
 	if registry == "" {
 		registry = "falconpulsar"
@@ -253,8 +261,6 @@ func CheckUpdates(ctx context.Context, fpVersion string) UpdateCheckResult {
 		}
 		out.Components = append(out.Components, row)
 	}
-
-	checkHostComponents(ctx, fpVersion, &out)
 	return out
 }
 
@@ -401,7 +407,7 @@ func isRealVersion(v string) bool {
 // The caller renders that as "image not pulled" rather than as a
 // confident "up to date."
 func localManifestDigest(ctx context.Context, containerName, expectedRef string) (string, error) {
-	expectedRepo := strings.SplitN(expectedRef, ":", 2)[0]
+	expectedRepo := repoOfRef(expectedRef)
 
 	// Path 1: running container's actual image.
 	if containerRunning(ctx, containerName) {
@@ -430,6 +436,17 @@ func localManifestDigest(ctx context.Context, containerName, expectedRef string)
 	// was built locally with no registry tag. Treat as "no local
 	// digest known."
 	return "", nil
+}
+
+// repoOfRef is a reference without its tag. The tag is after the last ':' that
+// follows the last '/': the first ':' of localhost:5000/falconpulsar/core:latest
+// ends the registry's host, and cutting there matched no digest at all, so every
+// component on a registry with a port read "not running" and "up to date".
+func repoOfRef(ref string) string {
+	if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
+		return ref[:i]
+	}
+	return ref
 }
 
 // repoDigestFor inspects a Docker image (by SHA or ref) and returns
@@ -626,13 +643,6 @@ func ApplyUpdates(ctx context.Context, stdout, stderr io.Writer) error {
 		return fmt.Errorf("docker compose up -d failed: %w", err)
 	}
 
-	// Best-effort cleanup. Errors are not surfaced — the upgrade itself
-	// succeeded; failing to clean up old images is cosmetic, not fatal.
-	removed := RemoveOrphanedImages(ctx, prevImageIDs)
-	if removed > 0 {
-		fmt.Fprintf(stdout, "Removed %d previous image(s).\n", removed)
-	}
-
 	// Health-gate the gateway like the platform installers do. Runs
 	// unconditionally: gateway liveness does not require FP_API_KEY
 	// (compose passes `FP_API_KEY: ${FP_API_KEY:-}`), and a crash-looping
@@ -641,6 +651,13 @@ func ApplyUpdates(ctx context.Context, stdout, stderr io.Writer) error {
 	fmt.Fprintln(stdout, "Waiting for the AI gateway to become healthy…")
 	if !waitGatewayHealthy(ctx, 180) {
 		return fmt.Errorf("AI gateway did not report healthy — check `docker logs falconpulsar-ai-gateway`")
+	}
+
+	// Best-effort cleanup, only now that the new images have proved themselves.
+	// Errors are not surfaced: failing to clean up old images is cosmetic. An
+	// image a rollback point keeps is tagged, so this leaves it alone.
+	if removed := RemoveOrphanedImages(ctx, prevImageIDs); removed > 0 {
+		fmt.Fprintf(stdout, "Removed %d previous image(s).\n", removed)
 	}
 	if !HasGatewayToken() {
 		// Minting the service credential needs admin credentials, which

@@ -469,6 +469,16 @@ func backupTarget(ctx context.Context, e Env, tw *tar.Writer, t target) (string,
 			return semantics, err
 		}
 		defer os.RemoveAll(staging)
+		// Under sudo the directory would be root's, and the snapshot is written
+		// from inside the container, as the service's user, which then could not
+		// write into it: `sudo fp backup` failed on every SQLite store.
+		if os.Geteuid() == 0 {
+			if e.Owner != nil {
+				_ = os.Chown(staging, e.Owner.UID, e.Owner.GID)
+			} else if uid, gid := ownerOf(t.hostDir); uid >= 0 {
+				_ = os.Chown(staging, uid, gid)
+			}
+		}
 	}
 
 	for _, db := range t.dbs {
@@ -573,6 +583,83 @@ func Peek(archive string) (Manifest, error) {
 	}
 	return man, fmt.Errorf("no manifest.json in archive")
 }
+
+// ArchiveInfo is what reading a whole archive shows.
+type ArchiveInfo struct {
+	Manifest Manifest
+	// ServiceBytes is how much each service restores.
+	ServiceBytes map[string]int64
+}
+
+// InspectArchive reads an archive to its end, which checks gzip's checksum and
+// proves every entry is there: Peek stops at the manifest, and this is for a
+// caller about to stop a stack on the strength of the answer.
+func InspectArchive(archive string) (ArchiveInfo, error) {
+	info := ArchiveInfo{ServiceBytes: map[string]int64{}}
+	f, err := os.Open(archive)
+	if err != nil {
+		return info, err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return info, err
+	}
+	tr := tar.NewReader(gz)
+	found := false
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return info, fmt.Errorf("damaged after %d bytes of entries: %w", total(info.ServiceBytes), err)
+		}
+		if hdr.Name == "manifest.json" {
+			data, err := io.ReadAll(tr)
+			if err != nil {
+				return info, err
+			}
+			if err := json.Unmarshal(data, &info.Manifest); err != nil {
+				return info, err
+			}
+			if info.Manifest.Kind != manifestKind {
+				return info, fmt.Errorf("not a FalconPulsar data backup (kind %q)", info.Manifest.Kind)
+			}
+			found = true
+			continue
+		}
+		service, _, _ := strings.Cut(hdr.Name, "/")
+		if hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		n, err := io.Copy(io.Discard, tr)
+		if err != nil {
+			return info, fmt.Errorf("damaged in %s: %w", hdr.Name, err)
+		}
+		info.ServiceBytes[service] += n
+	}
+	// tar stops at its end marker, before gzip's trailer. The checksum that
+	// covers every byte above is only checked when the stream is read to its end.
+	if _, err := io.Copy(io.Discard, gz); err != nil {
+		return info, fmt.Errorf("damaged: %w", err)
+	}
+	if !found {
+		return info, fmt.Errorf("no manifest.json in archive")
+	}
+	return info, nil
+}
+
+func total(m map[string]int64) int64 {
+	var n int64
+	for _, v := range m {
+		n += v
+	}
+	return n
+}
+
+// FreeBytes reports the space free on the disk that holds path.
+func FreeBytes(path string) (int64, error) { return freeBytes(path) }
 
 // CoreFromOlderBackup reports whether an archive carries a Core directory
 // copied by an fp backup older than the backup lease: live, file by file,

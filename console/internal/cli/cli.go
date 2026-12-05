@@ -22,6 +22,7 @@ import (
 	"github.com/falconpulsar/falconpulsar-installer/console/internal/auth"
 	"github.com/falconpulsar/falconpulsar-installer/console/internal/configbackup"
 	"github.com/falconpulsar/falconpulsar-installer/console/internal/databackup"
+	"github.com/falconpulsar/falconpulsar-installer/console/internal/rollback"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
@@ -72,6 +73,7 @@ func Root(runTUI func() error) *cobra.Command {
 		cmdBackup(),
 		cmdRestore(),
 		cmdUpdate(),
+		cmdRollback(),
 		cmdAbout(),
 		cmdDocs(),
 		cmdRequestFeature(),
@@ -811,6 +813,8 @@ func reportCoreOpenState(ctx context.Context, coreURL string, unattended bool) {
 func cmdUpdate() *cobra.Command {
 	var asJSON bool
 	var apply bool
+	var noBackup, stopCore bool
+	var backupDir string
 
 	c := &cobra.Command{
 		Use:   "update",
@@ -824,10 +828,28 @@ func cmdUpdate() *cobra.Command {
 			"work the same as public Docker Hub. Host components (the\n" +
 			"fp CLI, tray apps) are additionally checked against the published\n" +
 			"installer release version; that probe is best-effort and reports\n" +
-			"'unknown' when offline instead of failing the check.",
+			"'unknown' when offline instead of failing the check.\n" +
+			"\n" +
+			"Before it changes anything, --apply takes a rollback point: it keeps\n" +
+			"the running images under a local tag, copies the stack files, and backs\n" +
+			"up the data. fp rollback returns to that point. One point is kept, and\n" +
+			"the next update that changes something replaces it. FP_UPDATE_ROLLBACK\n" +
+			"in .env sets the default: full, images (no data archive) or off.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if apply {
-				return actions.ApplyUpdates(cmd.Context(), os.Stdout, os.Stderr)
+				ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+				defer stop()
+				o := rollback.ApplyOptions{
+					FPVersion: Version, NoBackup: noBackup, BackupDir: backupDir, StopCore: stopCore,
+					Stdout: os.Stdout, Stderr: os.Stderr,
+				}
+				if stdinIsTerminal() {
+					o.PrepareBackup = ensureBackupKey
+					if !stopCore {
+						o.ConfirmStop = confirmCoreStop
+					}
+				}
+				return rollback.Apply(ctx, o)
 			}
 			res := actions.CheckUpdates(cmd.Context(), Version)
 			if asJSON {
@@ -891,13 +913,63 @@ func cmdUpdate() *cobra.Command {
 			default:
 				fmt.Println("All components are up to date.")
 			}
+			if line := rollback.Summary(); line != "" {
+				fmt.Println(line)
+			}
 			return nil
 		},
 	}
 	c.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON (used by tray apps)")
 	c.Flags().BoolVar(&apply, "apply", false, "Pull updated images and recreate containers")
+	c.Flags().BoolVar(&noBackup, "no-backup", false, "with --apply: keep the images and stack files but make no data backup, so a rollback cannot return the data")
+	c.Flags().StringVar(&backupDir, "backup-dir", "", "with --apply: write the data backup to this directory instead of the stack directory")
+	c.Flags().BoolVar(&stopCore, "stop-core", false, "with --apply: if Core cannot be copied live, stop it briefly for a cold copy")
 
 	c.AddCommand(cmdUpdateMode())
+	return c
+}
+
+// cmdRollback: `fp rollback` returns the software and the data to the point the
+// last `fp update --apply` took. See package rollback for the order it works in.
+func cmdRollback() *cobra.Command {
+	var list, forget, softwareOnly, yes bool
+	var stamp, dataFile string
+	c := &cobra.Command{
+		Use:   "rollback",
+		Short: "Return the software and the data to before the last fp update --apply",
+		Long: `Return the software AND the data to the rollback point the last
+fp update --apply took.
+
+The containers are removed first, so the newer software cannot start on the
+restored data. compose.yml stays off its path until the data is fully placed,
+and it goes back last, so a rollback that is interrupted leaves nothing that can
+start; run fp rollback again to finish it.
+
+What was written after the point's backup leaves the running stack. It goes aside
+as *.pre-restore-* and is not deleted, but the older software is not expected to
+read it. --software-only leaves the data as the newer software left it.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+			defer stop()
+			switch {
+			case list:
+				return rollback.List(os.Stdout, os.Stderr)
+			case forget:
+				return rollback.Forget(ctx, yes, stdinIsTerminal(), os.Stdin, os.Stdout, os.Stderr)
+			}
+			return rollback.Return(ctx, rollback.ReturnOptions{
+				Stamp: stamp, SoftwareOnly: softwareOnly, DataFile: dataFile, Yes: yes,
+				Stdin: os.Stdin, Interactive: stdinIsTerminal(), Stdout: os.Stdout, Stderr: os.Stderr,
+			})
+		},
+	}
+	c.Flags().BoolVar(&list, "list", false, "show the rollback points on this machine and what they cost")
+	c.Flags().BoolVar(&forget, "forget", false, "remove the rollback points, which gives their disk space back and gives up the way back")
+	c.Flags().StringVar(&stamp, "point", "", "the point to return to (default: the newest)")
+	c.Flags().StringVar(&dataFile, "data", "", "an fp backup archive to restore instead of the point's own")
+	c.Flags().BoolVar(&softwareOnly, "software-only", false, "return the images and stack files but leave the data as the newer software left it")
+	c.Flags().BoolVar(&yes, "yes", false, "skip the confirmation prompt")
 	return c
 }
 

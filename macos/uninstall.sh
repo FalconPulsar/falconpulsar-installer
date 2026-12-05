@@ -347,7 +347,7 @@ fi
 while IFS= read -r img; do
     [ -z "$img" ] && continue
     docker rmi -f "$img" >/dev/null 2>&1 || FP_IMAGE_RM_FAILED=$((FP_IMAGE_RM_FAILED + 1))
-done < <(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^falconpulsar/')
+done < <(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E '^falconpulsar/|:fp-before-')
 set -e
 if [ "$FP_DOCKER_MISSING" = "1" ]; then
     log_warn "Docker unavailable — image cleanup skipped (remove images manually once Docker is running)"

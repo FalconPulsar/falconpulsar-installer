@@ -14,6 +14,7 @@
 //	fp config inspect <file>
 //	fp update [--apply|--json]  Check for / apply component updates
 //	fp update mode [manual|auto]
+//	fp rollback [--list|--forget|--software-only|--data <file>]
 //	fp about | docs | request-feature | uninstall
 //	fp tui              Explicit TUI launch
 //

@@ -71,6 +71,16 @@ class UpgradeGuards(unittest.TestCase):
             result = self.shell(f'FP_INSTALL_ACTION=upgrade; fp_registry_ensure_access() {{ return 1; }}; fp_try_upgrade_fastpath "{tmp}"')
             self.assertEqual(result.returncode, 2)
 
+    def test_unfinished_rollback_never_falls_through_to_the_full_installer(self):
+        # compose.yml is off its path during a rollback, which alone reads as "no
+        # stack here" (return 1) and would run the full installer on the data.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'rollback').mkdir()
+            (Path(tmp) / 'rollback' / 'IN_PROGRESS').write_text('{}')
+            result = self.shell(f'FP_INSTALL_ACTION=upgrade; fp_try_upgrade_fastpath "{tmp}"')
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('fp rollback', result.stderr)
+
     def test_published_bundles_include_the_complete_checker(self):
         guard = CHECK.read_text()
         for platform in ['linux', 'macos']:

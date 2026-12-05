@@ -55,6 +55,7 @@ PATH. The install path is wired in `shared/lib/fpcli.sh`.
 | `fp config inspect <file>` | — | decrypt + summarize a `.fpconfig` without applying it |
 | `fp update [--apply\|--json]` | Stack menu → Check for updates | registry digest probe; `--apply` upgrades in place |
 | `fp update mode [manual\|auto]` | — | read/set FP_UPDATE_MODE (tray auto-apply) |
+| `fp rollback [--list\|--forget\|--software-only\|--data <file>\|--point <stamp>]` | — | return the software and the data to the point the last `--apply` took (`internal/rollback`) |
 | `fp about` / `docs` / `request-feature` | Help menu | |
 | `fp uninstall` | — | On Linux / macOS runs `linux/uninstall.sh` (copied to `$FP_HOME/uninstall.sh` at install). On WSL hands off to the Windows Inno Setup uninstaller (`unins000.exe`) via interop. |
 

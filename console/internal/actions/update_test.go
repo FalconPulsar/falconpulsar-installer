@@ -18,3 +18,17 @@ func TestComponentImageRefMatchesComposeTagOverride(t *testing.T) {
 		})
 	}
 }
+
+func TestRepoOfRef(t *testing.T) {
+	for ref, want := range map[string]string{
+		"falconpulsar/core:latest":                "falconpulsar/core",
+		"localhost:5000/falconpulsar/core:latest": "localhost:5000/falconpulsar/core",
+		"registry.example.com:443/fp/core:1.2.3":  "registry.example.com:443/fp/core",
+		"registry.example.com/fp/core":            "registry.example.com/fp/core",
+		"localhost:5000/fp/core":                  "localhost:5000/fp/core",
+	} {
+		if got := repoOfRef(ref); got != want {
+			t.Errorf("repoOfRef(%q) = %q, want %q", ref, got, want)
+		}
+	}
+}

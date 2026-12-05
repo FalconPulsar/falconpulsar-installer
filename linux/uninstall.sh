@@ -369,7 +369,7 @@ while IFS= read -r img; do
     [ -z "$img" ] && continue
     run_as_fp_user "docker rmi -f '$img'" >/dev/null 2>&1 || \
         FP_IMAGE_RM_FAILED=$((FP_IMAGE_RM_FAILED + 1))
-done < <(run_as_fp_user "docker images --format '{{.Repository}}:{{.Tag}}'" 2>/dev/null | grep -E '^falconpulsar/')
+done < <(run_as_fp_user "docker images --format '{{.Repository}}:{{.Tag}}'" 2>/dev/null | grep -E '^falconpulsar/|:fp-before-')
 set -e
 if [ "$FP_IMAGE_RM_FAILED" -eq 0 ]; then
     log_success "Docker images removed"

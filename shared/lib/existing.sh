@@ -495,6 +495,13 @@ fp_core_upgrade_preflight() {
 fp_try_upgrade_fastpath() {
     local home="$1"
     if [ "${FP_INSTALL_ACTION:-}" != "upgrade" ]; then return 1; fi
+    # An unfinished fp rollback keeps compose.yml off its path on purpose. The
+    # check below would read that as "no stack here" and fall through to the
+    # full installer, on data that may be half placed.
+    if [ -f "${home}/rollback/IN_PROGRESS" ]; then
+        log_error "an fp rollback did not finish: run fp rollback to finish it, then upgrade"
+        return 2
+    fi
     if [ ! -f "${home}/compose.yml" ]; then return 1; fi
 
     # Re-probe the registry. The function is sourced from registry_auth.sh
