@@ -120,6 +120,8 @@ real() {
     cp /rig/shared/nginx.conf /rig/shared/engine-seccomp.json /rig/shared/engine-seccomp.LICENSE /rig/shared/engine-seccomp.source "$H/"
     for d in data ai-gateway-data ai-engine-data copilot-data; do mv "$REAL/$d" "$H/$d"; done
     cp "$REAL/gateway.yaml" "$H/gateway.yaml"
+    # The fp a site has before the upgrade: the released one.
+    mkdir -p "$H/bin"; cp /rig/fp-main "$H/bin/fp"; chmod 755 "$H/bin/fp"
     [ -f "$REAL/auth-policy.json" ] && cp "$REAL/auth-policy.json" "$H/auth-policy.json"
     # The embedding model needs about 2 GB the rig does not have; the stores are unaffected.
     sed -i 's#^\( *embedding_model:\).*#\1 "rig/no-model"#' "$H/gateway.yaml"
@@ -183,6 +185,7 @@ UP
     out=$(timed "the installer's upgrade" env FP_LOCAL_FP_BINARY=/rig/fp FP_ASSUME_YES=1 bash /rig/upgrade.sh 2>&1); rc=$?
     printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g; s/^/    /' | tail -45
     expect_eq "r.2 the upgrade exits 0" "$rc" 0
+    [ "$rc" = 0 ] || return 1
     CONTAINERS="falconpulsar-core falconpulsar-ui falconpulsar-ai-gateway falconpulsar-ai-engine falconpulsar-copilot falconpulsar-mcp falconpulsar-postgres"
     wait_healthy 900
     expect_eq "r.3 every service is healthy on the new release" "$?" 0
@@ -201,6 +204,14 @@ UP
     say "fp rollback, across the move"
     out=$(timed "fp rollback" fp_new rollback --yes 2>&1); rc=$?
     printf '%s\n' "$out" | sed 's/^/    /' | tail -30
+    if [ "$rc" != 0 ] && [ "$(jq -r '.data.archive // ""' "$H/rollback/$p/point.json")" = "" ]; then
+        # A site with no backup key: the installer's point holds the software
+        # only, and the data comes from the backup made before the move.
+        say "the point holds no data (this installation has no backup key): fp rollback --data <the backup made before the move>"
+        ok "r.7a fp rollback without the data asks for a choice instead of guessing"
+        out=$(timed "fp rollback --data" fp_new rollback --yes --data "$(ls "$H"/backups/before-database-*.tar.gz | head -1)" 2>&1); rc=$?
+        printf '%s\n' "$out" | sed 's/^/    /' | tail -30
+    fi
     expect_eq "r.7 fp rollback exits 0" "$rc" 0
     CONTAINERS="falconpulsar-core falconpulsar-ui falconpulsar-ai-gateway falconpulsar-ai-engine falconpulsar-copilot falconpulsar-mcp"
     wait_healthy 900

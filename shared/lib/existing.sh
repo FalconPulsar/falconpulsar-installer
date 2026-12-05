@@ -522,33 +522,71 @@ EOF_PATHS
     return 1
 }
 
-# _fp_as_stack_owner <home> <command…>
-#   Runs the command as the account that owns the stack when the upgrade is
-#   elevated, and as it is otherwise. The backup has each service write a
-#   snapshot into its own data folder; a folder root made there is one the
-#   service, which is not root, cannot write into (Linux; a first upgrade
-#   to the database failed on exactly that). Sets _FP_STACK_OWNER to the
-#   account, or to "" when the command ran as the caller.
-_fp_as_stack_owner() {
-    local home="$1" owner="" ohome=""
-    shift
+# _fp_root_owned <path…>: every path belongs to root and nobody else may
+# write it (Linux and macOS stat).
+_fp_root_owned() {
+    local path info
+    for path in "$@"; do
+        info=$(stat -c '%u %a' "$path" 2>/dev/null || stat -f '%u %Lp' "$path" 2>/dev/null || echo "")
+        case "$info" in
+            "0 "*) ;;
+            *) return 1 ;;
+        esac
+        # Group or others may write: the last two octal digits carry a 2.
+        case "${info#0 }" in
+            *[2367][0-7]|*[0-7][2367]) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+# _fp_run_fp <home> <fp binary> <arguments…>
+#   Runs an fp for the stack at <home>, with FP_HOME set. An elevated upgrade
+#   must not run, as root, a program an unprivileged account can replace:
+#     - the fp this installer brought (FP_LOCAL_FP_BINARY) is the installer's
+#       own. It runs as the stack's owner when there is one to switch to (the
+#       files it makes must be the owner's), else as the caller.
+#     - any other fp, such as <home>/bin/fp, runs as the account that owns
+#       the stack's folder. With no such account to switch to, it runs as
+#       root only when it, its folder and the stack's folder all belong to
+#       root and nobody else may write them. Otherwise it is not run (126).
+#   The owner is read from the folder itself, not from a file inside it.
+#   Sets _FP_STACK_OWNER to the account, or "" when it ran as the caller.
+_fp_run_fp() {
+    local home="$1" bin="$2" owner="" ohome="" own=0
+    shift 2
     _FP_STACK_OWNER=""
-    if [ "$(id -u)" = "0" ]; then
-        owner=$(stat -c '%U' "${home}/compose.yml" 2>/dev/null || stat -f '%Su' "${home}/compose.yml" 2>/dev/null || echo "")
+    if [ "$(id -u)" != "0" ]; then
+        env FP_HOME="$home" "$bin" "$@"; return
     fi
+    if [ -n "${FP_LOCAL_FP_BINARY:-}" ] && [ "$bin" = "$FP_LOCAL_FP_BINARY" ]; then own=1; fi
+    owner=$(stat -c '%U' "$home" 2>/dev/null || stat -f '%Su' "$home" 2>/dev/null || echo "")
     case "$owner" in
-        ""|root|UNKNOWN) "$@"; return ;;
+        ""|root|UNKNOWN) owner="" ;;
     esac
-    ohome=$(getent passwd "$owner" 2>/dev/null | cut -d: -f6 || true)
-    if command -v runuser >/dev/null 2>&1; then
-        _FP_STACK_OWNER="$owner"
-        runuser -u "$owner" -- env HOME="${ohome:-$home}" "$@"
-    elif command -v sudo >/dev/null 2>&1; then
-        _FP_STACK_OWNER="$owner"
-        sudo -n -H -u "$owner" -- "$@"
-    else
-        "$@"
+    if [ -n "$owner" ]; then
+        ohome=$(getent passwd "$owner" 2>/dev/null | cut -d: -f6 || true)
+        if command -v runuser >/dev/null 2>&1; then
+            _FP_STACK_OWNER="$owner"
+            runuser -u "$owner" -- env HOME="${ohome:-$home}" FP_HOME="$home" "$bin" "$@"; return
+        elif command -v sudo >/dev/null 2>&1; then
+            _FP_STACK_OWNER="$owner"
+            sudo -n -H -u "$owner" -- env FP_HOME="$home" "$bin" "$@"; return
+        fi
     fi
+    if [ "$own" = 1 ] || _fp_root_owned "$bin" "$(dirname "$bin")" "$home"; then
+        env FP_HOME="$home" "$bin" "$@"; return
+    fi
+    log_warn "${bin} can be replaced by an account that is not root, so it is not run as root"
+    return 126
+}
+
+# _fp_root_may_run <home> <fp binary>: whether the caller itself may run it
+# after the stack's owner could not (the owner has no access to Docker).
+_fp_root_may_run() {
+    [ "$(id -u)" != "0" ] && return 0
+    [ -n "${FP_LOCAL_FP_BINARY:-}" ] && [ "$2" = "$FP_LOCAL_FP_BINARY" ] && return 0
+    _fp_root_owned "$2" "$(dirname "$2")" "$1"
 }
 
 # fp_backup_before_database_move <home>
@@ -586,9 +624,9 @@ fp_backup_before_database_move() {
     if [ -n "$owner" ]; then chown -h "$owner" "${home}/backups" 2>/dev/null || true; fi
     out="${home}/backups/before-database-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
     local made=0
-    if _fp_as_stack_owner "$home" env FP_HOME="$home" "$fp_bin" backup --skip-core "$out" </dev/null && [ -s "$out" ]; then
+    if _fp_run_fp "$home" "$fp_bin" backup --skip-core "$out" </dev/null && [ -s "$out" ]; then
         made=1
-    elif [ -n "${_FP_STACK_OWNER:-}" ]; then
+    elif [ -n "${_FP_STACK_OWNER:-}" ] && _fp_root_may_run "$home" "$fp_bin"; then
         # The owner may have no access to Docker (a stack run by root alone).
         log_warn "the backup could not be made as ${_FP_STACK_OWNER}; trying as $(id -un)"
         rm -f "$out" 2>/dev/null || true
@@ -866,7 +904,7 @@ _fp_rollback_capable_fp() {
     fi
     candidate="${home}/bin/fp"
     if [ -x "$candidate" ] \
-        && _fp_as_stack_owner "$home" "$candidate" rollback --help 2>/dev/null | grep -q -- '--take'; then
+        && _fp_run_fp "$home" "$candidate" rollback --help 2>/dev/null | grep -q -- '--take'; then
         printf '%s\n' "$candidate"
         return 0
     fi
@@ -888,11 +926,10 @@ fp_take_rollback_point() {
     log_step "Taking a rollback point, so this upgrade can be undone with fp rollback"
     # As the stack's owner: the point's files must be the owner's, and the
     # backup's snapshots are written by the services' own user.
-    if ! _fp_as_stack_owner "$home" env FP_HOME="$home" "$fp_bin" rollback --take --best-effort; then
-        # The owner may not be allowed to use Docker; the caller is. Only the
-        # fp this installer brought runs as the caller: the one in the stack's
-        # folder is its owner's to replace, and is not run as root.
-        if [ -n "$_FP_STACK_OWNER" ] && [ "$fp_bin" = "${FP_LOCAL_FP_BINARY:-}" ] \
+    if ! _fp_run_fp "$home" "$fp_bin" rollback --take --best-effort; then
+        # The owner may not be allowed to use Docker; the caller is. Only an
+        # fp nobody but root can replace runs as the caller (_fp_root_may_run).
+        if [ -n "$_FP_STACK_OWNER" ] && _fp_root_may_run "$home" "$fp_bin" \
             && env FP_HOME="$home" "$fp_bin" rollback --take --best-effort; then
             log_warn "the rollback point was taken as $(id -un), not as ${_FP_STACK_OWNER}"
             _FP_ROLLBACK_FP="$fp_bin"
@@ -911,9 +948,9 @@ fp_settle_rollback_point() {
     local home="$1" failure="$2"
     [ -n "${_FP_ROLLBACK_FP:-}" ] || return 0
     if [ -n "$failure" ]; then
-        _fp_as_stack_owner "$home" env FP_HOME="$home" "$_FP_ROLLBACK_FP" rollback --settle-failed "$failure" || true
+        _fp_run_fp "$home" "$_FP_ROLLBACK_FP" rollback --settle-failed "$failure" || true
     else
-        _fp_as_stack_owner "$home" env FP_HOME="$home" "$_FP_ROLLBACK_FP" rollback --settle \
+        _fp_run_fp "$home" "$_FP_ROLLBACK_FP" rollback --settle \
             || log_warn "the rollback point could not be recorded as finished; fp rollback --list shows it"
     fi
     _FP_ROLLBACK_FP=""

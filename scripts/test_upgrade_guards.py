@@ -313,7 +313,9 @@ log_error() { echo "$*" >&2; }
                           f'{env} FP_INSTALL_ACTION=upgrade REPO_ROOT="{ROOT}"; fp_try_upgrade_fastpath "{home}"')
 
     def calls(self, home):
-        return (home / 'calls').read_text().splitlines() if (home / 'calls').exists() else []
+        # The question "can you take a point?" is asked first; it changes nothing.
+        lines = (home / 'calls').read_text().splitlines() if (home / 'calls').exists() else []
+        return [line for line in lines if line != 'rollback --help']
 
     def test_a_point_is_taken_before_anything_changes_and_learns_the_upgrade_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -346,6 +348,50 @@ log_error() { echo "$*" >&2; }
             result = subprocess.run(['bash', '-c', f'. "{common}"\n. "{EXISTING}"\ndie "stopped early"'],
                                     capture_output=True, text=True)
             self.assertEqual((result.returncode, self.calls(home)), (1, []))
+
+    def test_an_elevated_upgrade_never_runs_the_owners_fp_as_root(self):
+        common = ROOT / 'shared' / 'lib' / 'common.sh'
+        # The upgrade believes it is root; the stack and its fp belong to an
+        # ordinary account (the one running this test).
+        as_root = 'id() { if [ "${1:-}" = "-u" ]; then echo 0; else command id "$@"; fi; }\n'
+        no_switch = 'command() { case "${2:-}" in runuser|sudo) return 1;; esac; builtin command "$@"; }\n'
+        switch = ('runuser() { echo "as $2" >> "$HOME_LOG"; shift 3; "$@"; }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=())
+            self.fake_fp(home, self.CAPABLE)
+            # No way to switch account: the owner's fp is not run at all.
+            result = subprocess.run(
+                ['bash', '-c', f'. "{common}"\n. "{EXISTING}"\n' + self.LOGS + as_root + no_switch +
+                 f'rc=0; _fp_run_fp "{home}" "{home}/bin/fp" rollback --settle || rc=$?; echo "rc=$rc"'],
+                capture_output=True, text=True)
+            self.assertIn('rc=126', result.stdout, result.stderr)
+            self.assertIn('is not run as root', result.stderr)
+            self.assertEqual(self.calls(home), [])
+            # The point is then not taken by that fp either: the upgrade says it keeps no way back.
+            result = subprocess.run(
+                ['bash', '-c', f'. "{common}"\n. "{EXISTING}"\n' + self.LOGS + as_root + no_switch +
+                 f'fp_take_rollback_point "{home}"; echo "rc=$? fp=[$_FP_ROLLBACK_FP]"'],
+                capture_output=True, text=True)
+            self.assertIn('rc=0 fp=[]', result.stdout, result.stderr)
+            self.assertEqual(self.calls(home), [])
+            # With a way to switch, it runs as the account that owns the folder.
+            log = Path(tmp) / 'switch.log'
+            result = subprocess.run(
+                ['bash', '-c', f'. "{common}"\n. "{EXISTING}"\n' + self.LOGS + as_root + switch +
+                 f'HOME_LOG="{log}" _fp_run_fp "{home}" "{home}/bin/fp" rollback --settle; echo "rc=$?"'],
+                capture_output=True, text=True)
+            self.assertIn('rc=0', result.stdout, result.stderr)
+            self.assertEqual(self.calls(home), ['rollback --settle'])
+            import getpass
+            self.assertEqual(log.read_text().strip(), f'as {getpass.getuser()}')
+            # The caller itself may not run it after the owner could not.
+            result = subprocess.run(
+                ['bash', '-c', f'. "{common}"\n. "{EXISTING}"\n' + as_root +
+                 f'_fp_root_may_run "{home}" "{home}/bin/fp" && echo may=0 || echo may=1; '
+                 f'FP_LOCAL_FP_BINARY="{home}/bin/fp" _fp_root_may_run "{home}" "{home}/bin/fp" && echo own=0 || echo own=1'],
+                capture_output=True, text=True)
+            self.assertIn('may=1', result.stdout, result.stderr)
+            self.assertIn('own=0', result.stdout, result.stderr)
 
     def test_a_point_that_cannot_be_taken_stops_the_upgrade_with_nothing_changed(self):
         with tempfile.TemporaryDirectory() as tmp:
