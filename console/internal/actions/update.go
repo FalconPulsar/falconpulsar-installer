@@ -26,6 +26,11 @@
 //     retry + healthcheck wait baked in (existing.sh:fp_try_upgrade_
 //     fastpath). Reusing it means a single tested code path.
 //
+//   - No installer is ever placed beside fp, so in practice "apply" is the
+//     inline pull-and-recreate below. On the update that moves the services'
+//     records into the database it takes a backup first, stops on a second
+//     attempt, and puts the files back if it fails (dbmove.go).
+//
 // What this file does NOT do:
 //   - Refresh compose.yml / nginx.conf (full install.sh in upgrade
 //     mode handles those when they change). Tray-driven update is
@@ -634,6 +639,14 @@ func ApplyUpdates(ctx context.Context, stdout, stderr io.Writer) error {
 	// may have on the same image ID.
 	prevImageIDs := SnapshotComposeImageIDs(ctx)
 
+	// The services' records move from files into the database on their first
+	// start with an image that keeps them there. A backup comes before
+	// anything else on that update (dbmove.go).
+	move := pendingDatabaseMove(ctx)
+	if err := move.backupFirst(ctx, stdout, stderr); err != nil {
+		return err
+	}
+
 	// Gateway prerequisites (mandatory component). FP_GATEWAY_SECRET and
 	// gateway.yaml are created only when missing — the secret is NEVER
 	// regenerated, since rotating it would orphan provider keys encrypted
@@ -668,15 +681,21 @@ func ApplyUpdates(ctx context.Context, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, c)
 	}
 	if !MCPEnabled() {
-		_ = Compose(ctx, io.Discard, io.Discard, "--profile", "mcp", "rm", "-sf", "mcp")
+		_ = composeRun(ctx, io.Discard, io.Discard, "--profile", "mcp", "rm", "-sf", "mcp")
 	}
 
 	fmt.Fprintln(stdout, "Pulling latest images…")
-	if err := Compose(ctx, stdout, stderr, "pull"); err != nil {
+	if err := composeRun(ctx, stdout, stderr, "pull"); err != nil {
 		return fmt.Errorf("docker compose pull failed: %w", err)
 	}
+	// Before a service is changed: a second attempt at the move stops here.
+	if err := move.checkSecondAttempt(ctx, stdout, stderr); err != nil {
+		return err
+	}
 	fmt.Fprintln(stdout, "Recreating containers…")
-	if err := Compose(ctx, stdout, stderr, "up", "-d"); err != nil {
+	move.servicesStarting()
+	if err := composeRun(ctx, stdout, stderr, "up", "-d"); err != nil {
+		move.failed(stderr)
 		// Compose's own message for a name clash names only the offending
 		// container id, which tells the operator nothing about who owns it.
 		// Resolve the owner and say what to do about it.
@@ -699,8 +718,13 @@ func ApplyUpdates(ctx context.Context, stdout, stderr io.Writer) error {
 	// gateway must fail the update rather than pass silently. 180s matches
 	// fp_wait_for_gateway_ready's contract in shared/lib/bootstrap.sh.
 	fmt.Fprintln(stdout, "Waiting for the AI gateway to become healthy…")
-	if !waitGatewayHealthy(ctx, 180) {
+	if !gatewayHealthy(ctx, 180) {
+		move.failed(stderr)
 		return fmt.Errorf("AI gateway did not report healthy — check `docker logs falconpulsar-ai-gateway`")
+	}
+	if name := move.waitServices(ctx); name != "" {
+		move.failed(stderr)
+		return fmt.Errorf("%s did not report healthy — check `docker logs %s`", name, name)
 	}
 	if !HasGatewayToken() {
 		// Minting the service credential needs admin credentials, which
@@ -748,6 +772,9 @@ func ensureGatewayDataDir() error {
 	}
 	return nil
 }
+
+// gatewayHealthy is waitGatewayHealthy; a variable so tests can stand in.
+var gatewayHealthy = waitGatewayHealthy
 
 // waitGatewayHealthy polls the AI gateway's /health endpoint at
 // FP_GATEWAY_BIND:FP_GATEWAY_PORT (defaults 127.0.0.1:7436, honoring .env

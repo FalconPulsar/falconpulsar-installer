@@ -153,6 +153,7 @@ func targets(e Env) []target {
 			dbs: []string{
 				"conversations.db", "ssr.db", "user_memory.db", "ai_config.db",
 				"confirm_ids.db", "watches.db", "knowledge.db", "proposals.db",
+				"outside.db",
 			},
 			runner: func(cd, s, d string) []string { return pyVacuum("/app/data", s, d) },
 		},
