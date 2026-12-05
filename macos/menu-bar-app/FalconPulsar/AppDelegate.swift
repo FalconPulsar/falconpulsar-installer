@@ -732,6 +732,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .trimmingCharacters(in: .whitespaces).lowercased() == "true"
     }
 
+    /// The database. A standard service on every install: the AI Engine
+    /// keeps its record there.
+    private var postgresEnabled: Bool { true }
+
     /// Outside assistant service (compose profile "mcp"), on by default.
     /// "mcp" in COMPOSE_PROFILES is the switch compose reads; the installer
     /// keeps it in step with FP_MCP_ENABLED, and FP_MCP_ENABLED=false wins
@@ -845,6 +849,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if engineEnabled { args += ["--profile", "engine"] }
         if copilotEnabled { args += ["--profile", "copilot"] }
         if mcpEnabled { args += ["--profile", "mcp"] }
+        if postgresEnabled { args += ["--profile", "postgres"] }
         return args
     }
 
@@ -1563,6 +1568,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 ok.messageText = "Import complete"
                 ok.informativeText = "Restart the stack (Restart Stack) for all changes to take effect."
             }
+            // What the import renamed out of the way in the database. It is
+            // never dropped here: the operator removes it when satisfied.
+            let aside = ConfigBackup.lastImportSetAside
+            if !aside.isEmpty {
+                ok.informativeText += "\n\nSet aside, not deleted (remove when satisfied):\n" + aside.joined(separator: "\n")
+            }
             ok.addButton(withTitle: "OK")
             ok.runModal()
         } catch {
@@ -2108,7 +2119,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // everything regardless of the current enable state. Do NOT swap this
         // for composeProfileArgs() (which gates --profile engine on the live
         // enable flag); this mirrors the shared uninstall strategy.
-        let teardownProfiles = ["--profile", "ai", "--profile", "engine", "--profile", "copilot", "--profile", "mcp"]
+        let teardownProfiles = ["--profile", "ai", "--profile", "engine", "--profile", "copilot", "--profile", "mcp", "--profile", "postgres"]
 
         // 1. compose down (plus --volumes on purge).
         var downArgs = ["compose"] + teardownProfiles + ["down", "--remove-orphans"]

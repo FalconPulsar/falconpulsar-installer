@@ -320,6 +320,8 @@ fp_refresh_compose_profiles() {
         FP_MCP_ENABLED=true
         profiles="${profiles:+${profiles},}mcp"
     fi
+    # The database has no profile: it is a standard service. (An earlier
+    # installer had it behind "postgres"; the name is not carried forward.)
     COMPOSE_PROFILES="$profiles"
     export COMPOSE_PROFILES FP_MCP_ENABLED
 }

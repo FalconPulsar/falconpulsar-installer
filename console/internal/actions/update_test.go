@@ -14,6 +14,8 @@ func TestComponentImageRefMatchesComposeTagOverride(t *testing.T) {
 		{"empty override", "FP_COPILOT_IMAGE_TAG=\n", "copilot", "stable", "registry.example/fp/copilot:stable"},
 		{"mcp override", "FP_MCP_IMAGE_TAG=alpha.7\n", "mcp", "latest", "registry.example/fp/mcp:alpha.7"},
 		{"mcp fallback", "FP_COPILOT_IMAGE_TAG=alpha.123\n", "mcp", "stable", "registry.example/fp/mcp:stable"},
+		{"postgres ignores the stack tag", "", "postgres", "v0.1.4-alpha.200", "registry.example/fp/postgres:latest"},
+		{"postgres override", "FP_POSTGRES_IMAGE_TAG=17.12-1\n", "postgres", "stable", "registry.example/fp/postgres:17.12-1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stackWithEnv(t, test.env)
@@ -113,5 +115,40 @@ func TestEnsureMCPDefaultMintsMissingToken(t *testing.T) {
 	}
 	if got := parseEnvFile()["FP_MCP_TOKEN"]; len(got) != 64 {
 		t.Errorf("FP_MCP_TOKEN = %q, want 64 hex characters", got)
+	}
+}
+
+// The database is a standard service: whatever .env says, it is in every
+// compose call and in the update check.
+func TestPostgresIsAlwaysPartOfTheStack(t *testing.T) {
+	for _, test := range []struct {
+		name, env string
+		want      bool
+	}{
+		{"no profiles", "COMPOSE_PROFILES=\n", true},
+		{"no profiles line", "FP_PG_ADMIN_PASSWORD=x\n", true},
+		{"an old .env naming the profile", "COMPOSE_PROFILES=mcp,postgres\n", true},
+		{"Command Center on", "FP_COPILOT_ENABLED=true\nCOMPOSE_PROFILES=copilot,mcp\n", true},
+		{"Command Center off", "FP_COPILOT_ENABLED=false\nCOMPOSE_PROFILES=mcp\n", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stackWithEnv(t, test.env)
+			if got := PostgresEnabled(); got != test.want {
+				t.Fatalf("PostgresEnabled() = %v, want %v", got, test.want)
+			}
+			args := strings.Join(composeProfileArgs(), " ")
+			if got := strings.Contains(args, "--profile postgres"); got != test.want {
+				t.Errorf("composeProfileArgs() = %q, postgres included %v, want %v", args, got, test.want)
+			}
+			found := false
+			for _, spec := range componentsForCheck() {
+				if spec.containerName == "falconpulsar-postgres" {
+					found = true
+				}
+			}
+			if found != test.want {
+				t.Errorf("componentsForCheck() has falconpulsar-postgres = %v, want %v", found, test.want)
+			}
+		})
 	}
 }

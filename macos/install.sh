@@ -637,6 +637,11 @@ if [ -z "${FP_MCP_TOKEN:-}" ]; then
     log_info "generated FP_MCP_TOKEN (32 random bytes, hex)"
 fi
 
+# The database's passwords. Resolved on every install: the database is a
+# standard service. An existing value is always kept, so the database and
+# the services that use it never disagree between restarts.
+fp_resolve_pg_passwords "${FP_HOME}/.env"
+
 if [ -z "${FP_CONFIRM_SECRET:-}" ]; then
     if command -v openssl >/dev/null 2>&1; then
         FP_CONFIRM_SECRET="$(openssl rand -hex 32)"
@@ -731,6 +736,13 @@ FP_BRIDGE_TOKEN=${FP_BRIDGE_TOKEN}
 FP_MCP_ENABLED=${FP_MCP_ENABLED}
 # Shared secret between the outside assistant service and ai-gateway.
 FP_MCP_TOKEN=${FP_MCP_TOKEN}
+# The database (a standard service): the administrator's
+# password and one per service. The database applies them on every start:
+# to change one, change it here and restart the whole stack (fp restart).
+FP_PG_ADMIN_PASSWORD=${FP_PG_ADMIN_PASSWORD}
+FP_PG_GATEWAY_PASSWORD=${FP_PG_GATEWAY_PASSWORD}
+FP_PG_ENGINE_PASSWORD=${FP_PG_ENGINE_PASSWORD}
+FP_PG_COPILOT_PASSWORD=${FP_PG_COPILOT_PASSWORD}
 # HMAC secret for AI Gateway write-confirmation IDs (multi-worker).
 FP_CONFIRM_SECRET=${FP_CONFIRM_SECRET}
 FP_CC_MACHINE_KEY=${FP_CC_MACHINE_KEY}
@@ -893,6 +905,8 @@ HEALTH_SVCS="falconpulsar-core falconpulsar-ui falconpulsar-ai-gateway"
 [ "${FP_AI_ENGINE_ENABLED:-false}" = "true" ] && HEALTH_SVCS="${HEALTH_SVCS} falconpulsar-ai-engine"
 [ "${FP_COPILOT_ENABLED:-false}" = "true" ] && HEALTH_SVCS="${HEALTH_SVCS} falconpulsar-copilot"
 [ "${FP_MCP_ENABLED:-false}" = "true" ] && HEALTH_SVCS="${HEALTH_SVCS} falconpulsar-mcp"
+# The database is a standard service: the AI Engine keeps its record there.
+HEALTH_SVCS="${HEALTH_SVCS} falconpulsar-postgres"
 for svc in $HEALTH_SVCS; do
     if docker ps --filter "name=$svc" --filter "status=running" -q 2>/dev/null | grep -q .; then
         log_success "$svc: running"

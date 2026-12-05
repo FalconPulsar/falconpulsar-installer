@@ -64,6 +64,9 @@
 #              off, set FP_MCP_ENABLED=false in .env, then
 #              `fp update --apply` (the upgrade removes "mcp" from
 #              COMPOSE_PROFILES and leaves it off).
+#   postgres — the stack's SQL and vector database (PostgreSQL + pgvector).
+#              Off by default: no service uses it yet. To turn it on, add
+#              "postgres" to COMPOSE_PROFILES in .env, then `fp update --apply`.
 #   lab      — 500-node OPC UA simulator on 127.0.0.1:4840. Not for plant
 #              hosts. From the installer git checkout:
 #                docker compose -f shared/compose.yml --profile lab up -d opcua-500
@@ -229,8 +232,19 @@ services:
     depends_on:
       core:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
     environment:
       FALCONPULSAR_URL: http://core:7433
+      # The gateway keeps its record (conversations, user memory, the
+      # semantic registry, knowledge, proposals, AI settings, watches, the
+      # outside assistants' keys) in the stack's database: login and schema
+      # "gateway". Without the password it stops at start and says so. On
+      # the first start it copies each SQLite file an earlier version kept
+      # in /app/data, and keeps the file under a new name
+      # (<name>.migrated-<time>).
+      FP_PG_GATEWAY_PASSWORD: ${FP_PG_GATEWAY_PASSWORD:-}
+      FP_PG_HOST: postgres
       # Bearer service token written to .env by the installer after
       # first-run init. The gateway authenticates as itself using this
       # token instead of the admin username/password. The token has a
@@ -301,10 +315,16 @@ services:
           [[ $$status == *' 200 '* ]]
       interval: 15s
       timeout: 5s
-      start_period: 90s
+      # Long: the first start after the move to the database copies the
+      # SQLite files of the earlier version before it answers (seconds for
+      # most sites, minutes for years of conversations). A start that is
+      # ready sooner is healthy sooner; this only says how long a start may
+      # take before it counts as failed.
+      start_period: 900s
       retries: 5
     networks:
       - falconpulsar
+      - db
       # Answers the outside assistant service; internal network.
       - mcp_back
 
@@ -347,8 +367,17 @@ services:
     depends_on:
       core:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
     environment:
       FP_PORT: "8085"
+      # The Engine keeps its record (agents and their versions, runs, audit,
+      # incidents, connections, settings) in the stack's database: login and
+      # schema "engine". Without the password it stops at start and says so.
+      # On the first start it copies the SQLite file an earlier version kept
+      # in /data/db, and keeps that file under a new name.
+      FP_PG_ENGINE_PASSWORD: ${FP_PG_ENGINE_PASSWORD:-}
+      FP_PG_HOST: postgres
       # As for Copilot: sets this surface's `frame-ancestors` and the
       # <meta name="fp-shell-origin"> the embedded page reads to decide which
       # parent may hand it a session. See the note on the ui service.
@@ -360,7 +389,7 @@ services:
       # written to .env by the installer after first-run init.
       FP_CORE_TOKEN: ${FP_CORE_TOKEN:-${FP_API_KEY:-}}
       # Key material for encrypting connection credentials at rest in the
-      # engine's SQLite registry (services/bff/src/secrets.ts derives an
+      # engine's connection registry (services/bff/src/secrets.ts derives an
       # engine-specific key from it via HKDF). Deliberately the gateway
       # secret and NOT FP_API_KEY: this must have a stable lifecycle, and a
       # rotating service token would orphan every stored credential.
@@ -382,6 +411,7 @@ services:
       start_period: 20s
     networks:
       - falconpulsar
+      - db
 
   # ── Command Center / Copilot (OPTIONAL) — ops workspace ────────────────
   # Same data-dir pattern as Core and AI Engine:
@@ -429,13 +459,23 @@ services:
       # server refuses every machine post rather than treating a missing
       # secret as "allow all".
       FP_CC_MACHINE_KEY: ${FP_CC_MACHINE_KEY:-}
+      # Command Center keeps its record (rooms, messages, actions, audit,
+      # setup) in the stack's database: login and schema "copilot". Without
+      # the password the server stops at start and says so. On the first
+      # start it copies the SQLite file an earlier version kept in /data,
+      # and keeps that file under a new name.
+      FP_PG_COPILOT_PASSWORD: ${FP_PG_COPILOT_PASSWORD:-}
+      FP_PG_HOST: postgres
     volumes:
-      # Module state (SQLite) — parallel to Core FP_DATA_DIR→/data
+      # Data directory. After an upgrade it holds the earlier SQLite
+      # record, kept (command-center.db.migrated-<time>).
       - "${FP_COPILOT_DATA_DIR:-${FP_DATA_DIR}/../copilot-data}:/data"
       # Install-time policy (stack root, like gateway.yaml)
       - "${FP_HOME:-.}/auth-policy.json:/config/auth-policy.json:ro"
     depends_on:
       core:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
     healthcheck:
       test:
@@ -452,6 +492,7 @@ services:
       retries: 3
     networks:
       - falconpulsar
+      - db
 
   # ── Outside assistant service (OPTIONAL) — MCP for outside assistants ──
   # Profile "mcp", on by default (the installer puts "mcp" in
@@ -490,6 +531,52 @@ services:
       - mcp_front
       - mcp_back
 
+  # ── Database — PostgreSQL with pgvector ──────────────────────────────
+  # A standard service, on every install: the AI Engine keeps its record
+  # here, and so does Command Center when it is on. It will also hold the
+  # data of the AI Gateway; Core keeps its own time-series store and never
+  # uses it.
+  #
+  # On its first start it creates the database "falconpulsar" and, for each
+  # service, a login that owns a schema of the same name; one service cannot
+  # read another's schema. The four passwords are generated by the installer
+  # and kept in .env. The database applies them on every start, so .env is
+  # the truth: data kept from an earlier install opens with the passwords
+  # of the new one, and a changed password takes effect on the next start.
+  #
+  # No published port, and a network of its own with no route out. The data
+  # is in a Docker volume (not a host folder: PostgreSQL needs a Linux
+  # filesystem that it owns, which a folder shared from macOS or Windows is
+  # not). The container runs as uid 999 and never as root.
+  postgres:
+    image: ${FP_REGISTRY:-falconpulsar}/postgres:${FP_POSTGRES_IMAGE_TAG:-latest}
+    container_name: falconpulsar-postgres
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: ${FP_POSTGRES_MEM_LIMIT:-1g}
+    # PostgreSQL keeps parallel-query memory in /dev/shm; Docker's default
+    # of 64 MB is too small for it.
+    shm_size: 256m
+    # Time to write everything down and close cleanly before Docker kills it.
+    stop_grace_period: 60s
+    environment:
+      FP_PG_ADMIN_PASSWORD: ${FP_PG_ADMIN_PASSWORD:-}
+      FP_PG_GATEWAY_PASSWORD: ${FP_PG_GATEWAY_PASSWORD:-}
+      FP_PG_ENGINE_PASSWORD: ${FP_PG_ENGINE_PASSWORD:-}
+      FP_PG_COPILOT_PASSWORD: ${FP_PG_COPILOT_PASSWORD:-}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    tmpfs:
+      - /tmp:mode=1777
+      - /var/run/postgresql:uid=999,gid=999,mode=0755
+    # The image carries its own health check (pg_isready).
+    networks:
+      - db
+
   # ── Lab OPC UA simulator (OPTIONAL) — 500-node commissioning fixture ─
   # Profile "lab". Default stack does NOT start this. Do not add "lab" to
   # COMPOSE_PROFILES on a plant host. Does not touch Core / UI / Gateway.
@@ -522,3 +609,16 @@ networks:
     internal: true
   mcp_back:
     internal: true
+  # The database. Internal: no route out. The services that use the
+  # database join it as each one moves its data there.
+  db:
+    name: falconpulsar_db
+    driver: bridge
+    internal: true
+
+# ── Volume — the database's data ────────────────────────────────────────
+# Created on the database's first start. Kept by `fp update` and by an
+# uninstall that keeps data; removed only by an uninstall that deletes data.
+volumes:
+  postgres-data:
+    name: falconpulsar-postgres-data
