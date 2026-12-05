@@ -71,6 +71,97 @@ class UpgradeGuards(unittest.TestCase):
             result = self.shell(f'FP_INSTALL_ACTION=upgrade; fp_registry_ensure_access() {{ return 1; }}; fp_try_upgrade_fastpath "{tmp}"')
             self.assertEqual(result.returncode, 2)
 
+    # ── The move of the services' records into the database ────────────────
+    def stack(self, tmp, files=('ai-gateway-data/conversations.db', 'ai-engine-data/db/fp-agentics.db',
+                                'copilot-data/command-center.db')):
+        home = Path(tmp) / 'stack home'
+        (home / 'data').mkdir(parents=True)
+        (home / '.env').write_text(f'FP_DATA_DIR={home}/data\n')
+        (home / 'compose.yml').write_text('services: {}\n')
+        for name in files:
+            file = home / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text('old record')
+        return home
+
+    def fake_fp(self, home, body):
+        fp = home / 'bin' / 'fp'
+        fp.parent.mkdir(exist_ok=True)
+        fp.write_text('#!/bin/sh\n' + body)
+        fp.chmod(0o755)
+
+    LOGS = 'log_step() { :; }; log_warn() { echo "$*" >&2; }; log_success() { echo "$*"; }\n'
+
+    def test_a_backup_is_made_before_the_first_move_and_holds_no_core(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp)
+            self.fake_fp(home, 'echo "$FP_HOME|$*" > "$FP_HOME/called"; for a; do out="$a"; done; echo archive > "$out"\n')
+            result = self.shell(self.LOGS + f'fp_backup_before_database_move "{home}" && echo "made:$_FP_DB_MOVE_BACKUP"')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            made = list((home / 'backups').glob('before-database-*.tar.gz'))
+            self.assertEqual(len(made), 1)
+            self.assertIn(f'made:{made[0]}', result.stdout)
+            self.assertEqual(made[0].stat().st_mode & 0o777, 0o600)   # it holds .env
+            called = (home / 'called').read_text()
+            self.assertTrue(called.startswith(f'{home}|backup --skip-core '), called)
+
+    def test_a_failed_backup_stops_the_upgrade_before_anything_changes(self):
+        for body in ['exit 3\n', 'exit 0\n', None]:   # fails, writes nothing, is not there
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                home = self.stack(tmp)
+                if body is not None: self.fake_fp(home, body)
+                before = (home / 'compose.yml').read_text()
+                result = self.shell(self.LOGS + 'fp_registry_ensure_access() { return 0; }; docker() { echo "docker $*" >&2; }\n'
+                                    'fp_compose_pull_with_retry() { echo "docker pull" >&2; return 2; }\n'
+                                    f'FP_INSTALL_ACTION=upgrade REPO_ROOT="{ROOT}"; fp_try_upgrade_fastpath "{home}"')
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('Nothing was changed', result.stderr)
+                self.assertNotIn('docker ', result.stderr)
+                self.assertEqual((home / 'compose.yml').read_text(), before)
+                self.assertEqual(list((home / 'backups').glob('*')) if (home / 'backups').exists() else [], [])
+
+    def test_no_backup_when_there_is_nothing_to_move_or_the_operator_holds_a_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=('ai-gateway-data/conversations.db.migrated-20261204T124033Z',
+                                          'ai-engine-data/db/catalog-cache.db'))
+            self.fake_fp(home, 'exit 9\n')
+            result = self.shell(self.LOGS + f'fp_backup_before_database_move "{home}"; echo "rc:$?"')
+            self.assertIn('rc:0', result.stdout)
+            self.assertFalse((home / 'backups').exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp)
+            self.fake_fp(home, 'exit 9\n')
+            result = self.shell(self.LOGS + f'FP_SKIP_DATABASE_MOVE_BACKUP=1; fp_backup_before_database_move "{home}"; echo "rc:$?"')
+            self.assertIn('rc:0', result.stdout)
+            self.assertIn('no backup is made', result.stderr)
+
+    def test_a_failed_upgrade_puts_back_only_the_files_it_renamed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=(
+                'ai-gateway-data/conversations.db.migrated-20261204T124033Z',       # this upgrade
+                'ai-gateway-data/ssr.db.migrated-20261101T000000Z',                 # an earlier one
+                'ai-gateway-data/proposals.db.migrated-20261204T124040Z',           # its name is taken
+                'ai-gateway-data/proposals.db',
+                'ai-engine-data/db/fp-agentics.db.migrated-20261204T124030Z',
+                'ai-engine-data/db/fp-agentics.db.migrated-20261204T124030Z-journal',
+                'copilot-data/command-center.db.migrated-20261204T124029Z'))
+            (home / 'ai-gateway-data/proposals.db').write_text('in use')
+            result = self.shell(self.LOGS + f'_FP_DB_MOVE_SINCE=20261204T124000Z; _FP_DB_MOVE_BACKUP=/b.tar.gz; fp_database_move_failed "{home}"')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            names = sorted(str(f.relative_to(home)) for f in home.rglob('*.db*'))
+            self.assertEqual(names, [
+                'ai-engine-data/db/fp-agentics.db', 'ai-engine-data/db/fp-agentics.db-journal',
+                'ai-gateway-data/conversations.db',
+                'ai-gateway-data/proposals.db', 'ai-gateway-data/proposals.db.migrated-20261204T124040Z',
+                'ai-gateway-data/ssr.db.migrated-20261101T000000Z',
+                'copilot-data/command-center.db'])
+            self.assertEqual((home / 'ai-gateway-data/proposals.db').read_text(), 'in use')
+            self.assertIn('4 file(s) are back', result.stderr)
+            self.assertIn('/b.tar.gz', result.stderr)
+            # An upgrade that moved nothing says nothing and touches nothing.
+            quiet = self.shell(self.LOGS + f'_FP_DB_MOVE_SINCE=""; fp_database_move_failed "{home}"')
+            self.assertEqual((quiet.returncode, quiet.stderr), (0, ''))
+
     def test_published_bundles_include_the_complete_checker(self):
         guard = CHECK.read_text()
         for platform in ['linux', 'macos']:
