@@ -70,21 +70,30 @@ for line in open(sys.argv[1]):
     service, base, table, n = line.rstrip("\n").split("|")
     if not n.isdigit():
         odd.append(f"{service} {base} {table}: {n}"); continue
+    # Two of the Gateway's files had a table of this name; this one's rows
+    # went to another name in the shared schema.
+    if (service, base, table) == ("gateway", "user_memory.db", "saved_queries"):
+        table = "user_saved_queries"
     files[(service, table)] += int(n)
 for line in open(sys.argv[2]):
     service, table, n = line.rstrip("\n").split("|")
     db[(service, table)] = db.get((service, table), 0) + int(n)
-renamed = {("gateway", "saved_queries"): "user_saved_queries"}
-fewer, absent, rows_f, rows_d, same, more = [], [], 0, 0, 0, 0
+# Left behind on purpose: the Engine's `profiles`, which nothing has read since v1.
+dropped = {("engine", "profiles")}
+# Gateway 0.1.4-alpha.184 cuts a score's key to 1,500 bytes, and of two keys
+# that are then alike keeps the first. Later Gateways keep both.
+known = {("gateway", "entity_scores")}
+fewer, absent, rows_f, rows_d, same, more, notes = [], [], 0, 0, 0, 0, []
 for (service, table), n in sorted(files.items()):
     there = db.get((service, table))
-    if there is None and (service, table) in renamed:
-        there = db.get((service, renamed[(service, table)]))
     rows_f += n
     if there is None:
-        absent.append(f"{service}.{table} ({n} rows in the file)"); continue
+        if (service, table) in dropped: notes.append(f"{service}.{table}: {n} rows, not carried on purpose")
+        else: absent.append(f"{service}.{table} ({n} rows in the file)")
+        continue
     rows_d += there
-    if there < n: fewer.append(f"{service}.{table}: file {n}, database {there}")
+    if there < n and (service, table) in known: notes.append(f"{service}.{table}: file {n}, database {there} (known limit of the released Gateway)")
+    elif there < n: fewer.append(f"{service}.{table}: file {n}, database {there}")
     elif there == n: same += 1
     else: more += 1
 print(f"tables in the files {len(files)}; rows in the files {rows_f}; the same tables in the database hold {rows_d} rows")
@@ -92,6 +101,7 @@ print(f"tables with the same count {same}; with more in the database {more}; wit
 for line in fewer: print("  FEWER  " + line)
 for line in absent: print("  ABSENT " + line)
 for line in odd: print("  ODD    " + line)
+for line in notes: print("  NOTE   " + line)
 print(f"RESULT fewer={len(fewer)} absent_with_rows={sum(1 for a in absent if '(0 rows' not in a)}")
 PY
 }
@@ -195,10 +205,14 @@ UP
     for svc in engine copilot; do
         expect_eq "r.5 $svc keeps its record in the database" "$(record_of "$svc")" db
     done
-    expect_eq "r.5 no Gateway file is left under its own name" "$(ls "$H"/ai-gateway-data/*.db 2>/dev/null | wc -l | tr -d ' ')" 0
+    out=""
+    for f in ai_config confirm_ids conversations knowledge outside proposals ssr user_memory watches; do
+        [ -f "$H/ai-gateway-data/$f.db" ] && out="$out $f.db"
+    done
+    expect_eq "r.5 no store of the Gateway is left under its own name" "$out" ""
     count_files moved migrated; count_db after-move
     out=$(compare moved after-move); printf '%s\n' "$out" | sed 's/^/    /'
-    expect_contains "r.6 no table has fewer rows in the database than in its file" "$out" "RESULT fewer=0"
+    expect_contains "r.6 no table has fewer rows in the database than in its file" "$out" "RESULT fewer=0 absent_with_rows=0"
     say "the database: $(pg "select pg_size_pretty(pg_database_size('falconpulsar'))")"
 
     say "fp rollback, across the move"
@@ -241,13 +255,21 @@ PY
     # way forward is the installer again, as it was the first time.
     out=$(timed "the installer's second upgrade" env FP_LOCAL_FP_BINARY=/rig/fp FP_ASSUME_YES=1 bash /rig/upgrade.sh 2>&1); rc=$?
     printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g; s/^/    /' | tail -25
+    case "$out" in *FP_DATABASE_MOVE=use-files*)
+        # The archive from before the move holds no database, so the database
+        # kept the copy of the first move while the files came back: the
+        # upgrade stops and asks. After a rollback the files are the record.
+        ok "r.11a the second upgrade stops: the files are back and the database still holds the first copy"
+        out=$(timed "the second upgrade, FP_DATABASE_MOVE=use-files" env FP_DATABASE_MOVE=use-files FP_LOCAL_FP_BINARY=/rig/fp FP_ASSUME_YES=1 bash /rig/upgrade.sh 2>&1); rc=$?
+        printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g; s/^/    /' | grep -v 'Container \|starting' | tail -25 ;;
+    esac
     expect_eq "r.11 the update applies again" "$rc" 0
     CONTAINERS="falconpulsar-core falconpulsar-ui falconpulsar-ai-gateway falconpulsar-ai-engine falconpulsar-copilot falconpulsar-mcp falconpulsar-postgres"
     wait_healthy 900
     expect_eq "r.12 every service is healthy" "$?" 0
     count_files moved-again migrated; count_db after-second-move
     out=$(compare moved-again after-second-move); printf '%s\n' "$out" | sed 's/^/    /'
-    expect_contains "r.13 again no table has fewer rows in the database" "$out" "RESULT fewer=0"
+    expect_contains "r.13 again no table has fewer rows in the database" "$out" "RESULT fewer=0 absent_with_rows=0"
 
     say "fp cleanup"
     out=$(fp_new cleanup 2>&1); rc=$?

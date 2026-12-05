@@ -430,7 +430,7 @@ func (w world) chooseData(p *Point, o ReturnOptions) (string, databackup.Archive
 		}
 		return "", databackup.ArchiveInfo{}, fmt.Errorf("point %s cannot return the data: %s. Name an archive made before the update "+
 			"(fp rollback --data <file>), or pass --software-only to run the older software on the data as the newer software left it "+
-			"(nothing was changed)", p.Stamp, why)
+			"(nothing was changed)%s", p.Stamp, why, moveBackupHint(w.home))
 	}
 	info, err := w.inspect(archive)
 	if err != nil {
@@ -871,4 +871,22 @@ func Forget(ctx context.Context, yes, interactive bool, stdin io.Reader, stdout,
 	}
 	fmt.Fprintf(stdout, "Removed. %s of files freed, plus the images.\n", HumanBytes(freed))
 	return nil
+}
+
+// moveBackupHint names the archive the installer made before the services'
+// records moved into the database, when there is one: on a machine with no
+// backup key it is the only archive from before that update.
+func moveBackupHint(home string) string {
+	found, _ := filepath.Glob(filepath.Join(home, "backups", "before-database-*.tar.gz"))
+	if len(found) == 0 {
+		return ""
+	}
+	sort.Strings(found)
+	newest := found[len(found)-1]
+	st, err := os.Stat(newest)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf(". An archive made before the services' records moved into the database is here: %s (made %s; it holds those records, not Core's data)",
+		newest, st.ModTime().Format("2006-01-02 15:04"))
 }

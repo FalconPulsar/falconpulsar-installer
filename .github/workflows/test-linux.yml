@@ -241,7 +241,8 @@ jobs:
         run: |
           set -euo pipefail
           FPUID=$(id -u falconpulsar)
-          asfp() { sudo -u falconpulsar -H XDG_RUNTIME_DIR="/run/user/$FPUID" "$@"; }
+          asfp() { sudo -u falconpulsar -H XDG_RUNTIME_DIR="/run/user/$FPUID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$FPUID/bus" "$@"; }
+          ls -la "/run/user/$FPUID/" || true
           unit=$(sudo find /home /opt -maxdepth 6 -name falconpulsar.service -path '*systemd/user*' | head -1)
           [ -n "$unit" ] || { echo "ERROR: no systemd user unit was installed"; exit 1; }
           echo "unit: $unit"
