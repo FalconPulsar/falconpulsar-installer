@@ -547,6 +547,11 @@ fp_backup_before_database_move() {
         return 1
     fi
     mkdir -p "${home}/backups" || { log_error "could not create ${home}/backups. Nothing was changed."; return 1; }
+    # An elevated upgrade must not write, or change an owner, through a link.
+    if [ -L "${home}/backups" ] || [ ! -d "${home}/backups" ]; then
+        log_error "${home}/backups is not a folder. Nothing was changed."
+        return 1
+    fi
     out="${home}/backups/before-database-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
     if ! FP_HOME="$home" "$fp_bin" backup --skip-core "$out" </dev/null || [ ! -s "$out" ]; then
         rm -f "$out" 2>/dev/null || true
@@ -558,7 +563,7 @@ fp_backup_before_database_move() {
     # The archive holds .env: readable by the stack's owner only.
     chmod 0600 "$out" 2>/dev/null || true
     owner=$(stat -c '%U:%G' "${home}/compose.yml" 2>/dev/null || stat -f '%Su:%Sg' "${home}/compose.yml" 2>/dev/null || echo "")
-    if [ -n "$owner" ]; then chown "$owner" "${home}/backups" "$out" 2>/dev/null || true; fi
+    if [ -n "$owner" ]; then chown -h "$owner" "${home}/backups" "$out" 2>/dev/null || true; fi
     _FP_DB_MOVE_BACKUP="$out"
     log_success "backup written: ${out}"
     return 0

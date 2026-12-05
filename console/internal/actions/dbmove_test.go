@@ -377,3 +377,19 @@ func TestPutBackNeverReplacesAFile(t *testing.T) {
 		t.Error("the file in use was replaced")
 	}
 }
+
+// A link in place of the backups folder is not followed.
+func TestUpdateRefusesABackupsFolderThatIsALink(t *testing.T) {
+	s := newMoveStack(t)
+	elsewhere := t.TempDir()
+	if err := os.Symlink(elsewhere, filepath.Join(s.home, "backups")); err != nil {
+		t.Fatal(err)
+	}
+	_, errOut, err := s.apply()
+	if err == nil || !strings.Contains(errOut, "Nothing was changed") || len(s.steps) != 0 {
+		t.Fatalf("err=%v steps=%v\n%s", err, s.steps, errOut)
+	}
+	if left, _ := os.ReadDir(elsewhere); len(left) != 0 {
+		t.Errorf("something was written through the link: %v", left)
+	}
+}

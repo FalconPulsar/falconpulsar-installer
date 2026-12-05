@@ -216,6 +216,12 @@ func (m *databaseMove) backupFirst(ctx context.Context, stdout, stderr io.Writer
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return stopped(err)
 	}
+	// Run as root on a stack another user owns, a link in place of this
+	// folder would have the archive written, and its owner changed,
+	// somewhere else. Only a real folder is used.
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+		return stopped(fmt.Errorf("%s is not a folder", dir))
+	}
 	out := filepath.Join(dir, "before-database-"+moveNow().Format(databackup.MoveStampLayout)+".tar.gz")
 	if err := moveBackup(ctx, m.env, out, stderr); err != nil {
 		_ = os.Remove(out)
@@ -228,8 +234,8 @@ func (m *databaseMove) backupFirst(ctx context.Context, stdout, stderr io.Writer
 	// The archive holds .env: readable by the stack's owner only.
 	_ = os.Chmod(out, 0o600)
 	if o := m.env.Owner; o != nil && os.Geteuid() == 0 {
-		_ = os.Chown(dir, o.UID, o.GID)
-		_ = os.Chown(out, o.UID, o.GID)
+		_ = os.Lchown(dir, o.UID, o.GID)
+		_ = os.Lchown(out, o.UID, o.GID)
 	}
 	m.backup = out
 	fmt.Fprintf(stdout, "Backup written: %s\n", out)
