@@ -51,6 +51,7 @@ func fakeStack(t *testing.T) Env {
 	write("ai-gateway-data/ssr.db", "ssr-bytes")
 	write("ai-gateway-data/proposals.db", "policy-ledger")
 	write("ai-gateway-data/proposals.db-wal", "policy-wal")
+	write("ai-gateway-data/outside.db", "outside-keys")
 	write("ai-gateway-data/fastembed_cache/model.onnx", "1.3GB pretend") // must NOT travel
 	write("ai-engine-data/db/fp-agentics.db", "engine-bytes")
 	write("ai-engine-data/agentspecs/proc_x.spec.json", "{}")
@@ -103,6 +104,7 @@ func TestBackupCarriesTheStoresAndOnlyTheStores(t *testing.T) {
 		"config/compose.yml", "config/.env", "config/gateway.yaml", "config/engine-seccomp.json",
 		"gateway/conversations.db", "gateway/conversations.db-wal", "gateway/ssr.db",
 		"gateway/proposals.db", "gateway/proposals.db-wal",
+		"gateway/outside.db",
 		"engine/db/fp-agentics.db", "engine/agentspecs/proc_x.spec.json",
 		"engine/fleet-vitals.jsonl",
 		"copilot/command-center.db",
@@ -122,6 +124,9 @@ func TestBackupCarriesTheStoresAndOnlyTheStores(t *testing.T) {
 	}
 	if got["gateway/proposals.db"] != "policy-ledger" {
 		t.Errorf("proposal ledger lost")
+	}
+	if got["gateway/outside.db"] != "outside-keys" {
+		t.Errorf("outside assistant keys lost")
 	}
 	if got["gateway/conversations.db"] != "conv-bytes" {
 		t.Errorf("content mangled")
