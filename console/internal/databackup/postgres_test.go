@@ -221,3 +221,27 @@ func TestFileRestoreIgnoresTheDump(t *testing.T) {
 		t.Errorf("the file restore ran database commands: %v", s.calls)
 	}
 }
+
+// A stack from before the database has no database passwords in its .env:
+// its backup must not wait for a database that was never there. The backup
+// an upgrade takes before it adds the database runs on such a stack.
+func TestLoadEnvKnowsAStackWithoutTheDatabase(t *testing.T) {
+	for _, test := range []struct {
+		name, env string
+		want      bool
+	}{
+		{"before the database", "FP_VERSION=1\n", false},
+		{"an empty password", "FP_PG_ADMIN_PASSWORD=\n", false},
+		{"with the database", "FP_PG_ADMIN_PASSWORD=abc\n", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			home := t.TempDir()
+			if err := os.WriteFile(filepath.Join(home, ".env"), []byte(test.env), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := LoadEnv(home).PostgresEnabled; got != test.want {
+				t.Fatalf("PostgresEnabled = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
