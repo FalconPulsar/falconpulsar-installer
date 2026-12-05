@@ -127,6 +127,13 @@ type Env struct {
 	// close (docker stop -t 180); StartCore starts it again. nil = real docker.
 	StopCore  func(ctx context.Context) error
 	StartCore func(ctx context.Context) error
+	// ContainerRestarting reports whether Docker is restarting the named
+	// container over and over (it starts, fails and is started again); nil =
+	// real docker. StopContainer and StartContainer stop and start it for a
+	// cold copy; nil = real docker.
+	ContainerRestarting func(ctx context.Context, container string) bool
+	StopContainer       func(ctx context.Context, container string) error
+	StartContainer      func(ctx context.Context, container string) error
 }
 
 // FileOwner is a numeric uid:gid.
@@ -492,7 +499,7 @@ func Backup(ctx context.Context, e Env, outPath string, opts BackupOptions) (man
 // container does not: the folder takes the owner of the data folder it is
 // in, or the container cannot write there. A link is refused: root would
 // change an owner through it.
-func makeStaging(staging, hostDir string) error {
+func makeStaging(staging, hostDir string, owner *FileOwner) error {
 	if err := os.MkdirAll(staging, 0o755); err != nil {
 		return err
 	}
@@ -504,7 +511,11 @@ func makeStaging(staging, hostDir string) error {
 		return fmt.Errorf("%s is not a folder", staging)
 	}
 	if os.Geteuid() == 0 {
-		if uid, gid := ownerOf(hostDir); uid >= 0 {
+		// The stack's owner when the caller knows it (fp rollback under
+		// sudo), else whoever owns the data folder.
+		if owner != nil {
+			_ = os.Lchown(staging, owner.UID, owner.GID)
+		} else if uid, gid := ownerOf(hostDir); uid >= 0 {
 			_ = os.Lchown(staging, uid, gid)
 		}
 	}
@@ -514,11 +525,43 @@ func makeStaging(staging, hostDir string) error {
 func backupTarget(ctx context.Context, e Env, tw *tar.Writer, t target) (string, error) {
 	semantics := "cold-copy"
 	running := e.ContainerRunning(ctx, t.container)
+	if e.ContainerRestarting == nil {
+		e.ContainerRestarting = realContainerRestarting
+	}
+	if e.StopContainer == nil {
+		e.StopContainer = realStopContainer
+	}
+	if e.StartContainer == nil {
+		e.StartContainer = realStartContainer
+	}
+	// A container that keeps failing and being started again (the state an
+	// update that failed leaves a service in) cannot run the snapshot, and
+	// may write between two reads of a cold copy. It is stopped for the copy
+	// and started again afterwards, as it was.
+	stopped := false
+	stopForCopy := func() error {
+		if err := e.StopContainer(ctx, t.container); err != nil {
+			return fmt.Errorf("%s keeps restarting and could not be stopped for a copy: %w", t.container, err)
+		}
+		stopped, running = true, false
+		semantics = "cold-copy (the service kept restarting and was stopped for the copy)"
+		return nil
+	}
+	defer func() {
+		if stopped {
+			_ = e.StartContainer(context.WithoutCancel(ctx), t.container)
+		}
+	}()
+	if running && e.ContainerRestarting(ctx, t.container) {
+		if err := stopForCopy(); err != nil {
+			return semantics, err
+		}
+	}
 
 	staging := filepath.Join(t.hostDir, stagingDirName)
 	if running {
 		semantics = "point-in-time (VACUUM INTO in the owning container)"
-		if err := makeStaging(staging, t.hostDir); err != nil {
+		if err := makeStaging(staging, t.hostDir, e.Owner); err != nil {
 			return semantics, err
 		}
 		defer os.RemoveAll(staging)
@@ -534,13 +577,21 @@ func backupTarget(ctx context.Context, e Env, tw *tar.Writer, t target) (string,
 			relDst := stagingDirName + "/" + strings.ReplaceAll(db, "/", "__")
 			hostStaged := filepath.Join(t.hostDir, relDst)
 			_ = os.Remove(hostStaged) // VACUUM INTO refuses to overwrite
-			if err := e.DockerExec(ctx, t.container, t.runner("", db, relDst)); err != nil {
+			err := e.DockerExec(ctx, t.container, t.runner("", db, relDst))
+			if err == nil {
+				if err := addFile(tw, hostStaged, arc); err != nil {
+					return semantics, err
+				}
+				continue
+			}
+			// The exec can fail because the container went down between the
+			// check and the call. Only that case falls through to a cold copy.
+			if !e.ContainerRestarting(ctx, t.container) && e.ContainerRunning(ctx, t.container) {
 				return semantics, fmt.Errorf("snapshot %s: %w", db, err)
 			}
-			if err := addFile(tw, hostStaged, arc); err != nil {
+			if err := stopForCopy(); err != nil {
 				return semantics, err
 			}
-			continue
 		}
 		// Cold: the db plus its WAL/SHM siblings are consistent together.
 		if err := addFile(tw, src, arc); err != nil {
@@ -626,6 +677,83 @@ func Peek(archive string) (Manifest, error) {
 	}
 	return man, fmt.Errorf("no manifest.json in archive")
 }
+
+// ArchiveInfo is what reading a whole archive shows.
+type ArchiveInfo struct {
+	Manifest Manifest
+	// ServiceBytes is how much each service restores.
+	ServiceBytes map[string]int64
+}
+
+// InspectArchive reads an archive to its end, which checks gzip's checksum and
+// proves every entry is there: Peek stops at the manifest, and this is for a
+// caller about to stop a stack on the strength of the answer.
+func InspectArchive(archive string) (ArchiveInfo, error) {
+	info := ArchiveInfo{ServiceBytes: map[string]int64{}}
+	f, err := os.Open(archive)
+	if err != nil {
+		return info, err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return info, err
+	}
+	tr := tar.NewReader(gz)
+	found := false
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return info, fmt.Errorf("damaged after %d bytes of entries: %w", total(info.ServiceBytes), err)
+		}
+		if hdr.Name == "manifest.json" {
+			data, err := io.ReadAll(tr)
+			if err != nil {
+				return info, err
+			}
+			if err := json.Unmarshal(data, &info.Manifest); err != nil {
+				return info, err
+			}
+			if info.Manifest.Kind != manifestKind {
+				return info, fmt.Errorf("not a FalconPulsar data backup (kind %q)", info.Manifest.Kind)
+			}
+			found = true
+			continue
+		}
+		service, _, _ := strings.Cut(hdr.Name, "/")
+		if hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		n, err := io.Copy(io.Discard, tr)
+		if err != nil {
+			return info, fmt.Errorf("damaged in %s: %w", hdr.Name, err)
+		}
+		info.ServiceBytes[service] += n
+	}
+	// tar stops at its end marker, before gzip's trailer. The checksum that
+	// covers every byte above is only checked when the stream is read to its end.
+	if _, err := io.Copy(io.Discard, gz); err != nil {
+		return info, fmt.Errorf("damaged: %w", err)
+	}
+	if !found {
+		return info, fmt.Errorf("no manifest.json in archive")
+	}
+	return info, nil
+}
+
+func total(m map[string]int64) int64 {
+	var n int64
+	for _, v := range m {
+		n += v
+	}
+	return n
+}
+
+// FreeBytes reports the space free on the disk that holds path.
+func FreeBytes(path string) (int64, error) { return freeBytes(path) }
 
 // CoreFromOlderBackup reports whether an archive carries a Core directory
 // copied by an fp backup older than the backup lease: live, file by file,
@@ -1021,6 +1149,27 @@ func realContainerRunning(ctx context.Context, container string) bool {
 	cmd := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Running}}", container)
 	out, err := cmd.Output()
 	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+// realContainerRestarting: Docker is between two starts of the container, or
+// has started it again at least once and it is not healthy. A container that
+// was restarted once long ago and runs well is not restarting.
+func realContainerRestarting(ctx context.Context, container string) bool {
+	out, err := exec.CommandContext(ctx, "docker", "inspect", "-f",
+		"{{.State.Restarting}} {{.State.Status}}", container).Output()
+	if err != nil {
+		return false
+	}
+	f := strings.Fields(string(out))
+	return len(f) == 2 && (f[0] == "true" || f[1] == "restarting")
+}
+
+func realStopContainer(ctx context.Context, container string) error {
+	return runDocker(ctx, "stop", "-t", "30", container)
+}
+
+func realStartContainer(ctx context.Context, container string) error {
+	return runDocker(ctx, "start", container)
 }
 
 func fileExists(p string) bool { st, err := os.Stat(p); return err == nil && !st.IsDir() }

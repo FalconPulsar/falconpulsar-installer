@@ -1374,10 +1374,26 @@ if [ "$FP_INSTALL_MODE" = "systemd" ]; then
     # Enable lingering so the user unit survives logout / starts at boot.
     loginctl enable-linger "$FP_USER"
 
-    sudo -u "$FP_USER" -H XDG_RUNTIME_DIR="/run/user/${FP_UID}" \
-        systemctl --user daemon-reload
-    sudo -u "$FP_USER" -H XDG_RUNTIME_DIR="/run/user/${FP_UID}" \
-        systemctl --user enable falconpulsar.service
+    # Lingering starts the account's own systemd, but not at once: its bus
+    # appears a moment later, and a call made before that fails with "Failed
+    # to connect to bus". Start it now and wait for the bus (found by the
+    # systemd job of test-linux: every --mode systemd install failed here).
+    systemctl start "user@${FP_UID}.service" 2>/dev/null || true
+    for _ in $(seq 1 30); do
+        [ -S "/run/user/${FP_UID}/bus" ] && break
+        sleep 1
+    done
+    # As the account, on its own bus; if that is refused, through the system
+    # manager, which reaches the same user manager (systemd 248 and later).
+    _fp_user_systemctl() {
+        sudo -u "$FP_USER" -H XDG_RUNTIME_DIR="/run/user/${FP_UID}" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${FP_UID}/bus" systemctl --user "$@" \
+            || systemctl --user -M "${FP_USER}@" "$@"
+    }
+    _fp_user_systemctl daemon-reload \
+        || die "systemd did not accept the unit: the user manager of ${FP_USER} could not be reached. The stack runs; re-run with --mode docker, or check 'loginctl user-status ${FP_USER}'."
+    _fp_user_systemctl enable falconpulsar.service \
+        || die "the systemd unit could not be enabled for ${FP_USER}. The stack runs; check 'loginctl user-status ${FP_USER}'."
 
     log_success "systemd user unit installed and enabled"
     log_info "manage with: sudo -u ${FP_USER} XDG_RUNTIME_DIR=/run/user/${FP_UID} systemctl --user <cmd> falconpulsar"

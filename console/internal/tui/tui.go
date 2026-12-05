@@ -20,6 +20,7 @@ import (
 	"github.com/falconpulsar/falconpulsar-installer/console/internal/auth"
 	"github.com/falconpulsar/falconpulsar-installer/console/internal/cli"
 	"github.com/falconpulsar/falconpulsar-installer/console/internal/configbackup"
+	"github.com/falconpulsar/falconpulsar-installer/console/internal/rollback"
 	"github.com/falconpulsar/falconpulsar-installer/console/internal/theme"
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -1117,7 +1118,11 @@ func (a *App) renderUpdateCheckModal(res actions.UpdateCheckResult) {
 // inherit registry-auth re-probe + backoff retry + healthcheck wait.
 func (a *App) applyUpdates() {
 	a.tv.Suspend(func() {
-		_ = actions.ApplyUpdates(context.Background(), os.Stdout, os.Stderr)
+		if err := rollback.Apply(context.Background(), rollback.ApplyOptions{
+			FPVersion: cli.Version, Stdout: os.Stdout, Stderr: os.Stderr,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "\n%v\n", err)
+		}
 		fmt.Println("\nPress Enter to return to the console…")
 		_, _ = fmt.Scanln()
 	})

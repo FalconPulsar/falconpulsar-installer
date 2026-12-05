@@ -17,8 +17,10 @@ package databackup
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -173,4 +175,80 @@ func RestoreLegacyStoreFiles(e Env, since string) int {
 		}
 	}
 	return count
+}
+
+// serviceOfStore maps a LegacyStore's service to its compose service and to
+// the schemas that hold its record.
+var serviceOfStore = map[string]struct {
+	Compose string
+	Schemas []string
+}{
+	"gateway": {"ai-gateway", []string{"gateway", GatewayHistorySchema}},
+	"engine":  {"ai-engine", []string{"engine"}},
+	"copilot": {"copilot", []string{"copilot"}},
+}
+
+// ComposeServicesOf names the compose services that own the given files.
+func ComposeServicesOf(stores []LegacyStore) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, s := range stores {
+		if svc, ok := serviceOfStore[s.Service]; ok && !seen[svc.Compose] {
+			seen[svc.Compose] = true
+			out = append(out, svc.Compose)
+		}
+	}
+	return out
+}
+
+// UseFilesAgain makes the services copy their files into the database a
+// second time: for each service that owns one of the files given (those a
+// second attempt found beside a record already in the database), the record
+// in the database is set aside as <schema>_pre_restore_<time> and an empty
+// one takes its place. Nothing is dropped. The services must be stopped.
+//
+// The AI Gateway keeps nine files in two schemas, and both are set aside
+// together. That is refused unless every file the database says it copied is
+// there under its own name: a file that is not would be left out of the new
+// record without a word.
+//
+// Returns the names of what was set aside.
+func UseFilesAgain(ctx context.Context, e Env, found []LegacyStore, copies DatabaseCopies) ([]string, error) {
+	e.postgresDefaults()
+	services := map[string]bool{}
+	for _, s := range found {
+		if _, ok := serviceOfStore[s.Service]; !ok {
+			return nil, fmt.Errorf("%q is not a service whose files move into the database", s.Service)
+		}
+		services[s.Service] = true
+	}
+	if services["gateway"] {
+		var missing []string
+		for name := range copies.GatewayFiles {
+			if !fileExists(filepath.Join(e.GatewayDir, name)) {
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) > 0 {
+			sort.Strings(missing)
+			return nil, fmt.Errorf("the database holds the AI Gateway's copy of %s, and no file of that name is in %s: replacing the copy in the database would leave it out",
+				strings.Join(missing, ", "), e.GatewayDir)
+		}
+	}
+	var asides []string
+	for _, service := range []string{"gateway", "engine", "copilot"} {
+		if !services[service] {
+			continue
+		}
+		for _, schema := range serviceOfStore[service].Schemas {
+			aside, err := SetServiceSchemaAside(ctx, e, schema)
+			if err != nil {
+				return asides, err
+			}
+			if aside != "" {
+				asides = append(asides, aside)
+			}
+		}
+	}
+	return asides, nil
 }

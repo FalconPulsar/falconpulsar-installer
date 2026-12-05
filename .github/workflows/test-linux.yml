@@ -1,9 +1,10 @@
 # =============================================================================
 # test-linux — smoke-test the Linux installer in a clean container.
 #
-# We can't realistically test systemd-mode in a container without a lot of
-# privileged-mode hackery, so this job tests `--mode docker` only. The
-# systemd path is exercised manually before each release.
+# Two jobs. `--mode docker` runs in a clean Ubuntu container. `--mode systemd`
+# cannot (a container has no systemd), so it runs on the runner itself, which
+# is an Ubuntu host with systemd and Docker: the unit is installed, and the
+# stack is stopped and started through it.
 #
 # Runs on every push and pull request that touches the linux/ or shared/
 # directories.
@@ -203,3 +204,104 @@ jobs:
         # The installer's own healthcheck loop fails the job if the stack
         # doesn't come up; the explicit checks above additionally pin the
         # mandatory AI Gateway (running container + passing /health).
+
+  smoke-systemd:
+    name: smoke (ubuntu 24.04, mode=systemd)
+    runs-on: ubuntu-24.04
+    # The same gate as above: this runs the checked-out install.sh as root.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af >/dev/null
+          df -h /
+
+      - name: Install with --mode systemd on the runner
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOCKERHUB_USERNAME:-}" ] || [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "ERROR: DOCKERHUB_USERNAME / DOCKERHUB_TOKEN not set" >&2; exit 1
+          fi
+          # The images are private: root and the stack's user both pull.
+          echo "$DOCKERHUB_TOKEN" | sudo docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+          sudo useradd --system --create-home --home-dir /home/falconpulsar --shell /bin/bash falconpulsar 2>/dev/null || true
+          sudo install -d -m 0700 -o falconpulsar -g falconpulsar /home/falconpulsar/.docker
+          sudo install -m 0600 -o falconpulsar -g falconpulsar /root/.docker/config.json /home/falconpulsar/.docker/config.json
+          sudo FP_ASSUME_YES=1 FP_ADMIN_PASS="ci-$(openssl rand -hex 16)" bash linux/install.sh --mode systemd --yes
+
+      - name: The unit is installed, and stops and starts the stack
+        run: |
+          set -euo pipefail
+          FPUID=$(id -u falconpulsar)
+          asfp() { sudo -u falconpulsar -H XDG_RUNTIME_DIR="/run/user/$FPUID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$FPUID/bus" "$@"; }
+          unit=$(sudo find /home /opt -maxdepth 6 -name falconpulsar.service -path '*systemd/user*' | head -1)
+          [ -n "$unit" ] || { echo "ERROR: no systemd user unit was installed"; exit 1; }
+          echo "unit: $unit"
+          [ "$(asfp systemctl --user is-enabled falconpulsar.service)" = enabled ] \
+            || { echo "ERROR: the unit is not enabled"; exit 1; }
+          loginctl show-user falconpulsar --property=Linger | grep -qx 'Linger=yes' \
+            || { echo "ERROR: lingering is not enabled, so the unit would not start at boot"; exit 1; }
+          running() { sudo docker ps --format '{{.Names}}' | grep -c '^falconpulsar-' || true; }
+          # One unit command; when it fails, say what the unit itself said.
+          unitctl() {
+            asfp systemctl --user "$1" falconpulsar.service && return 0
+            echo "ERROR: systemctl --user $1 falconpulsar.service failed"
+            asfp systemctl --user status falconpulsar.service --no-pager || true
+            asfp journalctl --user -u falconpulsar.service --no-pager | tail -60 || true
+            sudo docker ps -a || true
+            return 1
+          }
+          echo "containers after the install: $(running)"
+          [ "$(running)" -ge 6 ] || { echo "ERROR: the install left fewer than six containers running"; sudo docker ps -a; exit 1; }
+
+          # start: the unit takes over a stack that already runs (fp start is idempotent).
+          unitctl start
+          [ "$(asfp systemctl --user is-active falconpulsar.service)" = active ] \
+            || { echo "ERROR: the unit is not active after start"; asfp systemctl --user status falconpulsar.service || true; exit 1; }
+
+          # stop: every container of the stack stops, the database included.
+          unitctl stop
+          [ "$(running)" -eq 0 ] || { echo "ERROR: containers still run after stop"; sudo docker ps; exit 1; }
+
+          # start again: the whole stack returns and answers.
+          unitctl start
+          for name in falconpulsar-core falconpulsar-postgres falconpulsar-ai-gateway falconpulsar-ai-engine falconpulsar-ui falconpulsar-mcp; do
+            sudo docker ps --format '{{.Names}}' | grep -qx "$name" \
+              || { echo "ERROR: $name is not running after systemctl start"; sudo docker ps -a; asfp journalctl --user -u falconpulsar.service --no-pager | tail -40 || true; exit 1; }
+          done
+          ok=0
+          for _ in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:7436/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:7433/health >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+          done
+          [ "$ok" = 1 ] || { echo "ERROR: Core or the AI Gateway does not answer after systemctl start"; sudo docker ps -a; exit 1; }
+          echo "systemd mode: unit enabled, lingering on, stop and start work, Core and the AI Gateway answer"
+
+          # A rollback that did not finish must keep the unit from starting the stack.
+          # The installer downloads the released fp: until a release carries
+          # fp rollback, the installed fp does not know the guard, and this
+          # part is passed over (and says so).
+          home=$(dirname "$(sudo find /home /opt -maxdepth 4 -name .env -path '*falconpulsar*' | head -1)")
+          if ! sudo -u falconpulsar "$home/bin/fp" rollback --help 2>/dev/null | grep -q -- '--take'; then
+            echo "the installed fp is from before fp rollback: the unfinished-rollback check is passed over"
+            exit 0
+          fi
+          asfp systemctl --user stop falconpulsar.service
+          sudo -u falconpulsar mkdir -p "$home/rollback"
+          sudo -u falconpulsar touch "$home/rollback/IN_PROGRESS"
+          if asfp systemctl --user start falconpulsar.service; then
+            echo "ERROR: the unit started a stack while a rollback was unfinished"; exit 1
+          fi
+          [ "$(running)" -eq 0 ] || { echo "ERROR: containers run while a rollback is unfinished"; exit 1; }
+          sudo -u falconpulsar rm -f "$home/rollback/IN_PROGRESS"
+          asfp systemctl --user reset-failed falconpulsar.service || true
+          asfp systemctl --user start falconpulsar.service
+          echo "an unfinished rollback keeps the unit from starting the stack; after it, the unit starts"

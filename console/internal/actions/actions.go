@@ -6,6 +6,7 @@
 package actions
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -487,6 +488,9 @@ func composeProfileArgs() []string {
 // gateway.yaml exists as a file before any compose command to prevent Docker
 // from creating a directory at that path.
 func Compose(ctx context.Context, stdout, stderr io.Writer, args ...string) error {
+	if err := errRollbackUnfinished(args); err != nil {
+		return err
+	}
 	EnsureGatewayConfig()
 	base := []string{"compose"}
 	base = append(base, composeProfileArgs()...)
@@ -501,6 +505,98 @@ func Compose(ctx context.Context, stdout, stderr io.Writer, args ...string) erro
 	}
 	return cmd.Run()
 }
+
+// RollbackDirName holds the rollback points under the stack directory, and
+// RollbackGuardName, inside it, exists while a rollback has begun and not
+// finished. See package rollback.
+const (
+	RollbackDirName   = "rollback"
+	RollbackGuardName = "IN_PROGRESS"
+)
+
+// errRollbackUnfinished refuses to start anything while a rollback is placing
+// data. compose.yml is off its path by then, so compose would fail anyway, with a
+// message that says nothing about why.
+func errRollbackUnfinished(args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+	switch args[0] {
+	case "up", "start", "restart", "create", "run":
+	default:
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(HomeDir(), RollbackDirName, RollbackGuardName)); err != nil {
+		return nil
+	}
+	return fmt.Errorf("a rollback did not finish, so nothing may start on data that may be half placed: run fp rollback to finish it")
+}
+
+// ComposeProfileArgs is the --profile list every fp compose call passes.
+func ComposeProfileArgs() []string { return composeProfileArgs() }
+
+// ComposeDirect runs `docker compose` in the stack directory with exactly these
+// profiles. It is Compose for the one caller that must act during a rollback, so
+// it neither checks for one nor provisions a missing gateway.yaml.
+func ComposeDirect(ctx context.Context, stdout, stderr io.Writer, profiles []string, args ...string) error {
+	cmd := exec.CommandContext(ctx, dockerPath(), append(append([]string{"compose"}, profiles...), args...)...)
+	cmd.Dir = HomeDir()
+	cmd.Env = dockerEnv()
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	return cmd.Run()
+}
+
+// ComposeDirectOutput is ComposeDirect returning standard output.
+func ComposeDirectOutput(ctx context.Context, profiles []string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, dockerPath(), append(append([]string{"compose"}, profiles...), args...)...)
+	cmd.Dir = HomeDir()
+	cmd.Env = dockerEnv()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", commandError(err, stderr.String())
+	}
+	return string(out), nil
+}
+
+// DockerOutput runs the docker CLI and returns standard output, with what it
+// said on standard error in the error.
+func DockerOutput(ctx context.Context, args ...string) (string, error) {
+	cmd := dockerCmd(ctx, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", commandError(err, stderr.String())
+	}
+	return string(out), nil
+}
+
+// DockerLogsToFile writes a container's recent logs to path. Most of what the
+// services log goes to standard error, so both streams go in.
+func DockerLogsToFile(ctx context.Context, container, path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	cmd := dockerCmd(ctx, "logs", "--tail", "20000", container)
+	cmd.Stdout = f
+	cmd.Stderr = f
+	return cmd.Run()
+}
+
+func commandError(err error, stderr string) error {
+	if s := strings.TrimSpace(stderr); s != "" {
+		return fmt.Errorf("%w: %s", err, s)
+	}
+	return err
+}
+
+// EnvValue reads one value from the stack's .env.
+func EnvValue(key string) string { return parseEnvFile()[key] }
 
 // Status struct describes the live state of the four services (plus the
 // optional AI Engine when the install enables it).

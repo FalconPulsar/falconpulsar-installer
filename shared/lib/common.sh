@@ -71,7 +71,17 @@ log_debug() {
 # ── Error handling ───────────────────────────────────────────────────────────
 die() {
     log_error "$*"
+    _fp_before_exit "$*"
     exit 1
+}
+
+# What must not be lost when the installer stops on an error: a library may
+# define fp_on_fatal <reason> (existing.sh does, so that an upgrade's rollback
+# point learns the upgrade failed). It can never stop the exit.
+_fp_before_exit() {
+    if declare -f fp_on_fatal >/dev/null 2>&1; then
+        fp_on_fatal "$1" || true
+    fi
 }
 
 # Trap helper — install with: trap 'on_error $LINENO' ERR
@@ -80,6 +90,7 @@ on_error() {
     log_error "installer failed at line ${line} (exit $?)"
     log_error "see the lines above for details. To re-run with verbose output:"
     log_error "    FP_DEBUG=1 bash $0"
+    _fp_before_exit "the installer failed at line ${line}"
     exit 1
 }
 
