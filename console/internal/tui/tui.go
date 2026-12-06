@@ -237,53 +237,27 @@ func (a *App) startPolling() {
 
 func (a *App) refreshServices() {
 	a.services.Clear()
-	type svcRow struct {
-		name, note, stateStr string
-		dotColor             tcell.Color
-		stateColor           tcell.Color
-	}
-	var rows []svcRow
-	rows = append(rows, svcRow{"Core", "time-series engine",
-		stateLabel(a.status.Core), dotColor(a.status.Core), stateColor(a.status.Core)})
-	rows = append(rows, svcRow{"Web UI", actions.UIURL(),
-		stateLabel(a.status.UI), dotColor(a.status.UI), stateColor(a.status.UI)})
-	rows = append(rows, svcRow{"AI Capabilities", actions.GatewayURL(),
-		stateLabel(a.status.Gateway), dotColor(a.status.Gateway), stateColor(a.status.Gateway)})
-	rows = append(rows, svcRow{"REST API", actions.RestURL(),
-		stateLabel(a.status.APIHealthy), dotColor(a.status.APIHealthy), stateColor(a.status.APIHealthy)})
-	if a.status.EngineEnabled {
-		rows = append(rows, svcRow{"AI Engine", actions.EngineURL(),
-			stateLabel(a.status.Engine), dotColor(a.status.Engine), stateColor(a.status.Engine)})
-	}
-	if a.status.CopilotEnabled {
-		rows = append(rows, svcRow{"Command Center", actions.CopilotURL(),
-			stateLabel(a.status.Copilot), dotColor(a.status.Copilot), stateColor(a.status.Copilot)})
-	}
-
-	for i, r := range rows {
-		dot := tview.NewTableCell("●").SetAlign(tview.AlignCenter).SetTextColor(r.dotColor)
-		name := tview.NewTableCell(r.name).SetTextColor(theme.Text)
-		state := tview.NewTableCell(r.stateStr).SetTextColor(r.stateColor)
-		note := tview.NewTableCell(r.note).SetTextColor(theme.TextDim)
-		a.services.SetCell(i, 0, dot)
-		a.services.SetCell(i, 1, name)
-		a.services.SetCell(i, 2, state)
-		a.services.SetCell(i, 3, note)
+	for i, r := range a.status.Services() {
+		c := stateTcell(r.State)
+		a.services.SetCell(i, 0, tview.NewTableCell("●").SetAlign(tview.AlignCenter).SetTextColor(c))
+		a.services.SetCell(i, 1, tview.NewTableCell(r.Name).SetTextColor(theme.Text))
+		a.services.SetCell(i, 2, tview.NewTableCell(r.State).SetTextColor(c))
+		a.services.SetCell(i, 3, tview.NewTableCell(r.Note).SetTextColor(theme.TextDim))
 	}
 	a.refreshDetails(a.services.GetSelection())
 }
 
-func dotColor(on bool) tcell.Color {
-	if on {
+// stateTcell is the colour of one service state: green running, amber
+// starting or unhealthy, red stopped.
+func stateTcell(state string) tcell.Color {
+	switch state {
+	case actions.StateRunning:
 		return theme.Running
+	case actions.StateStopped:
+		return theme.Stopped
+	default:
+		return theme.Partial
 	}
-	return theme.Stopped
-}
-func stateColor(on bool) tcell.Color {
-	if on {
-		return theme.Running
-	}
-	return theme.Stopped
 }
 
 func (a *App) refreshDetails(row ...int) {
@@ -291,42 +265,41 @@ func (a *App) refreshDetails(row ...int) {
 	if len(row) > 0 {
 		r = row[0]
 	}
-	labels := []string{"Core", "Web UI", "AI Capabilities", "REST API"}
-	engineLine := ""
-	if a.status.EngineEnabled {
-		labels = append(labels, "AI Engine")
-		engineLine = "AI Engine    " + stateLabel(a.status.Engine) + "\n"
-	}
-	if a.status.CopilotEnabled {
-		labels = append(labels, "Command Center")
-		engineLine += "Command Center " + stateLabel(a.status.Copilot) + "\n"
-	}
-	if r < 0 || r >= len(labels) {
-		r = 0
-	}
-	s := fmt.Sprintf(
-		"[::b]%s[-:-:-]\n\n"+
-			"Stack aggregate: [#00AAFF]%s[-]\n\n"+
-			"Core         %s\n"+
-			"Web UI       %s\n"+
-			"AI Capabilities %s\n"+
-			"REST API     %s\n"+
-			"%s\n"+
-			"[#9CA3AF]Version %s — %s[-]",
-		labels[r], a.status.Aggregate(),
-		stateLabel(a.status.Core), stateLabel(a.status.UI),
-		stateLabel(a.status.Gateway), stateLabel(a.status.APIHealthy),
-		engineLine,
-		cli.Version, actions.HomeDir(),
-	)
-	a.details.SetText(s)
+	a.details.SetText(detailsText(a.status, r, cli.Version, actions.HomeDir()))
 }
 
-func stateLabel(on bool) string {
-	if on {
-		return "[#22C55E]running[-]"
+// detailsText is the Details panel: the selected service's name, the stack's
+// aggregate, and one line for every service the install runs.
+func detailsText(st actions.Status, selected int, version, home string) string {
+	rows := st.Services()
+	if selected < 0 || selected >= len(rows) {
+		selected = 0
 	}
-	return "[#EF4444]stopped[-]"
+	width := 0
+	for _, r := range rows {
+		if len(r.Name) > width {
+			width = len(r.Name)
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[::b]%s[-:-:-]\n\n", rows[selected].Name)
+	fmt.Fprintf(&b, "Stack aggregate: [#00AAFF]%s[-]\n\n", st.Aggregate())
+	for _, r := range rows {
+		fmt.Fprintf(&b, "%-*s %s\n", width, r.Name, stateLabel(r.State))
+	}
+	fmt.Fprintf(&b, "\n[#9CA3AF]Version %s — %s[-]", version, home)
+	return b.String()
+}
+
+func stateLabel(state string) string {
+	switch state {
+	case actions.StateRunning:
+		return "[#22C55E]running[-]"
+	case actions.StateStopped:
+		return "[#EF4444]stopped[-]"
+	default:
+		return "[#F59E0B]" + state + "[-]"
+	}
 }
 
 // ─── Key handling ───────────────────────────────────────────────────────────
@@ -958,28 +931,40 @@ func (a *App) checkForUpdates() {
 // Host updates are NOT covered by "Apply now" (that's `docker compose
 // pull`); the row points at the installer releases page instead.
 func (a *App) renderUpdateCheckModal(res actions.UpdateCheckResult) {
+	a.pushUpdateCheckModal(res, updateCheckText(res))
+}
+
+// The update panel's width, and the width of the text inside its frame
+// (border and padding take three columns on each side). Text wider than
+// updateModalText is cut by the window, so anything long is wrapped to it.
+const (
+	updateModalWidth = 76
+	updateModalText  = updateModalWidth - 6
+)
+
+// updateCheckText is everything the update panel says.
+func updateCheckText(res actions.UpdateCheckResult) string {
 	var b strings.Builder
+	nameW := res.NameWidth()
 	fmt.Fprintf(&b, "Registry: [::b]%s[-:-:-]   Tag: [::b]%s[-:-:-]\n\n", res.Registry, res.Tag)
 	for _, comp := range res.Components {
 		switch {
 		case comp.ErrorKind != "":
-			fmt.Fprintf(&b, "  [#F59E0B]?[-]  %-18s registry error ([#F59E0B]%s[-])\n",
-				comp.Name, comp.ErrorKind)
-			if comp.Error != "" {
-				msg := comp.Error
-				if len(msg) > 110 {
-					msg = msg[:109] + "…"
+			fmt.Fprintf(&b, "  [#F59E0B]?[-]  %-*s registry error ([#F59E0B]%s[-])\n",
+				nameW, comp.Name, comp.ErrorKind)
+			if reason := actions.RegistryErrorReason(comp.Error); reason != "" {
+				for _, line := range actions.WrapText(reason, updateModalText-7) {
+					fmt.Fprintf(&b, "       [#6B7280]%s[-]\n", tview.Escape(line))
 				}
-				fmt.Fprintf(&b, "       [#6B7280]%s[-]\n", msg)
 			}
 		case comp.UpdateAvailable:
-			fmt.Fprintf(&b, "  [#10B981]↑[-]  %-18s update available\n", comp.Name)
+			fmt.Fprintf(&b, "  [#10B981]↑[-]  %-*s update available\n", nameW, comp.Name)
 			fmt.Fprintf(&b, "       local:  %s\n", shortDigestForTUI(comp.LocalDigest))
 			fmt.Fprintf(&b, "       remote: %s\n", shortDigestForTUI(comp.RemoteDigest))
 		case comp.LocalDigest == "":
-			fmt.Fprintf(&b, "  [#F59E0B]–[-]  %-18s container not running\n", comp.Name)
+			fmt.Fprintf(&b, "  [#F59E0B]–[-]  %-*s container not running\n", nameW, comp.Name)
 		default:
-			fmt.Fprintf(&b, "  [#10B981]✓[-]  %-18s up to date\n", comp.Name)
+			fmt.Fprintf(&b, "  [#10B981]✓[-]  %-*s up to date\n", nameW, comp.Name)
 		}
 	}
 	fmt.Fprintln(&b)
@@ -987,13 +972,15 @@ func (a *App) renderUpdateCheckModal(res actions.UpdateCheckResult) {
 	for _, host := range res.HostComponents {
 		switch {
 		case host.ErrorKind != "":
-			fmt.Fprintf(&b, "  [#F59E0B]?[-]  %-18s %s\n", host.Name, host.Error)
+			fmt.Fprintf(&b, "  [#F59E0B]?[-]  %-*s %s\n", nameW, host.Name, host.Error)
 		case host.UpdateAvailable:
-			fmt.Fprintf(&b, "  [#10B981]⬆[-]  %-18s v%s available (installed v%s)\n",
-				host.Name, host.LatestVersion, host.InstalledVersion)
+			// Two lines: on one, the installed version fell past the
+			// panel's edge.
+			fmt.Fprintf(&b, "  [#10B981]⬆[-]  %-*s v%s available\n", nameW, host.Name, host.LatestVersion)
+			fmt.Fprintf(&b, "       [#6B7280]installed: v%s[-]\n", host.InstalledVersion)
 		default:
-			fmt.Fprintf(&b, "  [#10B981]✓[-]  %-18s up to date (v%s)\n",
-				host.Name, host.InstalledVersion)
+			fmt.Fprintf(&b, "  [#10B981]✓[-]  %-*s up to date (v%s)\n",
+				nameW, host.Name, host.InstalledVersion)
 		}
 	}
 	if res.HostAny {
@@ -1004,7 +991,19 @@ func (a *App) renderUpdateCheckModal(res actions.UpdateCheckResult) {
 	switch {
 	case res.AnyError:
 		fmt.Fprintln(&b, "[#F59E0B]One or more registry probes failed.[-]")
-		fmt.Fprintln(&b, "Common causes: expired credentials, registry unreachable, or wrong FP_REGISTRY.")
+		// The whole first error, wrapped: the window is narrower than
+		// Docker's line, and the end of that line is the part that says why.
+		if _, raw := res.FirstError(); raw != "" {
+			fmt.Fprintln(&b, "First error:")
+			for _, line := range actions.WrapText(raw, updateModalText-2) {
+				fmt.Fprintf(&b, "  [#6B7280]%s[-]\n", tview.Escape(line))
+			}
+		}
+		for _, kind := range res.ErrorKinds() {
+			for _, line := range actions.WrapText(actions.RegistryAdvice(kind), updateModalText) {
+				fmt.Fprintln(&b, line)
+			}
+		}
 		fmt.Fprintln(&b)
 		fmt.Fprintln(&b, "[#6B7280]Press [::b]r[-:-:-] to retry, [::b]Esc[-:-:-] to close.[-]")
 	case res.Any:
@@ -1017,19 +1016,25 @@ func (a *App) renderUpdateCheckModal(res actions.UpdateCheckResult) {
 			fmt.Fprintln(&b, "[#6B7280]Press [::b]a[-:-:-] to apply now, [::b]Esc[-:-:-] to close.[-]")
 		}
 	case res.HostAny:
-		fmt.Fprintln(&b, "Container images are up to date; a host component update is available (see above).")
+		fmt.Fprintln(&b, "Container images are up to date; a host component update is")
+		fmt.Fprintln(&b, "available (see above).")
 		fmt.Fprintln(&b, "[#6B7280]Press [::b]Esc[-:-:-] to close.[-]")
 	case res.HostProbeFailed:
-		fmt.Fprintln(&b, "Container images are up to date. Host component status unknown (no internet access).")
+		fmt.Fprintln(&b, "Container images are up to date. Host component status unknown")
+		fmt.Fprintln(&b, "(no internet access).")
 		fmt.Fprintln(&b, "[#6B7280]Press [::b]Esc[-:-:-] to close.[-]")
 	default:
 		fmt.Fprintln(&b, "[#10B981]All components are up to date.[-]")
 		fmt.Fprintln(&b, "[#6B7280]Press [::b]Esc[-:-:-] to close.[-]")
 	}
+	return b.String()
+}
 
+// pushUpdateCheckModal shows the panel and wires its keys.
+func (a *App) pushUpdateCheckModal(res actions.UpdateCheckResult, text string) {
 	tv := tview.NewTextView().SetDynamicColors(true).SetWrap(false)
 	tv.SetBackgroundColor(theme.Panel)
-	tv.SetText(b.String())
+	tv.SetText(text)
 	// Enter does whatever this panel's one action is. It used to do
 	// nothing at all — the frame's footer said "Enter: confirm", the
 	// operator pressed it, and the dialog sat there. Esc was the only key
@@ -1081,12 +1086,12 @@ func (a *App) renderUpdateCheckModal(res actions.UpdateCheckResult) {
 	// section, per-row error detail lines) — size the modal to the text
 	// instead of a fixed 18, clamped so a pathological error blob can't
 	// swallow the screen.
-	contentH := strings.Count(b.String(), "\n") + 1
+	contentH := strings.Count(text, "\n") + 1
 	if contentH < 14 {
 		contentH = 14
 	}
-	if contentH > 28 {
-		contentH = 28
+	if contentH > 34 {
+		contentH = 34
 	}
 	hint := "Enter: close · Esc: close"
 	switch {
@@ -1095,7 +1100,7 @@ func (a *App) renderUpdateCheckModal(res actions.UpdateCheckResult) {
 	case res.Any:
 		hint = "Enter or a: apply now · Esc: close"
 	}
-	a.pushModalHint("Check for updates", tv, 76, contentH, hint)
+	a.pushModalHint("Check for updates", tv, updateModalWidth, contentH, hint)
 
 	// Auto-apply countdown — only fires if mode=auto, updates available,
 	// no probe errors, and the modal is still on top after 30s. Operator
@@ -1158,6 +1163,14 @@ func (a *App) showAbout() {
 	if actions.CopilotEnabled() {
 		copilotLine = fmt.Sprintf("  Command Center  %s\n",
 			actions.GetContainerInfo(ctx, "falconpulsar-copilot").DisplayString())
+	}
+	if actions.MCPEnabled() {
+		copilotLine += fmt.Sprintf("  Outside assist. %s\n",
+			actions.GetContainerInfo(ctx, "falconpulsar-mcp").DisplayString())
+	}
+	if actions.PostgresEnabled() {
+		copilotLine += fmt.Sprintf("  Database        %s\n",
+			actions.GetContainerInfo(ctx, "falconpulsar-postgres").DisplayString())
 	}
 
 	tv := tview.NewTextView().SetDynamicColors(true).SetWrap(false)

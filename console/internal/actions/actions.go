@@ -598,8 +598,29 @@ func commandError(err error, stderr string) error {
 // EnvValue reads one value from the stack's .env.
 func EnvValue(key string) string { return parseEnvFile()[key] }
 
-// Status struct describes the live state of the four services (plus the
-// optional AI Engine when the install enables it).
+// Service states, as Status.Services reports them.
+const (
+	StateRunning   = "running"
+	StateStarting  = "starting"  // up, Docker's health check has not passed yet
+	StateUnhealthy = "unhealthy" // up, Docker's health check is failing
+	StateStopped   = "stopped"
+)
+
+// ServiceStatus is one row of the stack's status, ready to print.
+type ServiceStatus struct {
+	Key   string // "core", "ui", "gateway", "api", "engine", "copilot", "mcp", "database"
+	Name  string // what a person calls it
+	State string // one of the State* constants
+	Note  string // where a person reaches it, or what it is
+}
+
+// Up reports whether the service's container is up (healthy or not).
+func (s ServiceStatus) Up() bool { return s.State != StateStopped }
+
+// Status struct describes the live state of every service the install runs:
+// Core, the Web UI, the AI Gateway and the database always; the AI Engine,
+// Command Center and the outside assistant service when the install has them
+// on.
 type Status struct {
 	Core       bool
 	UI         bool
@@ -621,61 +642,137 @@ type Status struct {
 	// aggregate and the status renderers agree on whether Command Center
 	// participates.
 	CopilotEnabled bool
+	// MCP is the falconpulsar-mcp (outside assistant service) container
+	// state; MCPEnabled mirrors MCPEnabled() at poll time.
+	MCP        bool
+	MCPEnabled bool
+	// Database is the falconpulsar-postgres container state;
+	// DatabaseEnabled mirrors PostgresEnabled() at poll time.
+	Database        bool
+	DatabaseEnabled bool
+	// Health holds Docker's health answer for a container that is up but
+	// not healthy: service key → StateUnhealthy or StateStarting. A
+	// healthy container, a stopped one and one with no health check have
+	// no entry.
+	Health map[string]string
 }
 
-// Aggregate returns a single word describing overall status. All three
-// services (core, ui, ai-gateway) plus a healthy REST API are required
-// for "running" — a stopped gateway yields "partial". When the optional
-// AI Engine is enabled it participates too — a stopped engine likewise
-// yields "partial".
-func (s Status) Aggregate() string {
-	expected := 3 // core + ui + ai-gateway
-	running := 0
-	if s.Core {
-		running++
+func (s Status) state(key string, up bool) string {
+	if !up {
+		return StateStopped
 	}
-	if s.UI {
-		running++
+	if h := s.Health[key]; h != "" {
+		return h
 	}
-	if s.Gateway {
-		running++
+	return StateRunning
+}
+
+// Services lists every service that takes part in this install, in the order
+// a person reads them. All three renderers (the console's Services and
+// Details panels and `fp status`) print this one list, so a service added
+// here appears in all of them.
+func (s Status) Services() []ServiceStatus {
+	api := StateStopped
+	if s.APIHealthy {
+		api = StateRunning
+	}
+	rows := []ServiceStatus{
+		{"core", "Core", s.state("core", s.Core), "time-series engine"},
+		{"ui", "Web UI", s.state("ui", s.UI), UIURL()},
+		{"gateway", "AI Capabilities", s.state("gateway", s.Gateway), GatewayURL()},
+		{"api", "REST API", api, RestURL()},
 	}
 	if s.EngineEnabled {
-		expected++ // optional ai-engine counts only when enabled
-		if s.Engine {
-			running++
-		}
+		rows = append(rows, ServiceStatus{"engine", "AI Engine", s.state("engine", s.Engine), EngineURL()})
 	}
 	if s.CopilotEnabled {
-		expected++ // optional Command Center counts only when enabled
-		if s.Copilot {
-			running++
+		rows = append(rows, ServiceStatus{"copilot", "Command Center", s.state("copilot", s.Copilot), CopilotURL()})
+	}
+	if s.MCPEnabled {
+		rows = append(rows, ServiceStatus{"mcp", "Outside assistant service", s.state("mcp", s.MCP), "service for outside assistants"})
+	}
+	if s.DatabaseEnabled {
+		rows = append(rows, ServiceStatus{"database", "Database", s.state("database", s.Database), "PostgreSQL, inside the stack only"})
+	}
+	return rows
+}
+
+// Unhealthy lists the keys of the services that are up but whose Docker
+// health check is failing, in Services order.
+func (s Status) Unhealthy() []string {
+	var out []string
+	for _, r := range s.Services() {
+		if r.State == StateUnhealthy {
+			out = append(out, r.Key)
 		}
 	}
-	if running == expected && s.APIHealthy {
+	return out
+}
+
+// Aggregate returns a single word describing overall status. "running"
+// needs every service of the install up, none of them failing its health
+// check, and a REST API that answers. Anything short of that with at least
+// one container up is "partial"; nothing up is "stopped". A service that is
+// still starting counts as up: a stack is not degraded because it was just
+// started.
+func (s Status) Aggregate() string {
+	up, all, healthy := 0, true, true
+	for _, r := range s.Services() {
+		if r.Key == "api" {
+			continue // not a container: judged below
+		}
+		if r.Up() {
+			up++
+		} else {
+			all = false
+		}
+		if r.State == StateUnhealthy {
+			healthy = false
+		}
+	}
+	if all && healthy && s.APIHealthy {
 		return "running"
 	}
-	if running == 0 {
+	if up == 0 {
 		return "stopped"
 	}
 	return "partial"
 }
 
+// containerState is how Poll asks Docker about one container. A variable so
+// a test can answer for Docker.
+var containerState = dockerContainerState
+
 // Poll checks container + API health. Non-blocking for each individual call.
 func Poll(ctx context.Context) Status {
-	var st Status
-	st.Core = containerRunning(ctx, "falconpulsar-core")
-	st.UI = containerRunning(ctx, "falconpulsar-ui")
-	st.Gateway = containerRunning(ctx, "falconpulsar-ai-gateway")
+	st := Status{Health: map[string]string{}}
+	probe := func(key, name string) bool {
+		up, health := containerState(ctx, name)
+		if up && (health == StateUnhealthy || health == StateStarting) {
+			st.Health[key] = health
+		}
+		return up
+	}
+	st.Core = probe("core", "falconpulsar-core")
+	st.UI = probe("ui", "falconpulsar-ui")
+	st.Gateway = probe("gateway", "falconpulsar-ai-gateway")
 	// Re-read the flag on every poll so an .env edit shows up without a
 	// console restart. Disabled installs skip the docker probe entirely.
 	st.EngineEnabled = EngineEnabled()
 	if st.EngineEnabled {
-		st.Engine = containerRunning(ctx, "falconpulsar-ai-engine")
+		st.Engine = probe("engine", "falconpulsar-ai-engine")
 	}
 	st.CopilotEnabled = CopilotEnabled()
 	if st.CopilotEnabled {
-		st.Copilot = containerRunning(ctx, "falconpulsar-copilot")
+		st.Copilot = probe("copilot", "falconpulsar-copilot")
+	}
+	st.MCPEnabled = MCPEnabled()
+	if st.MCPEnabled {
+		st.MCP = probe("mcp", "falconpulsar-mcp")
+	}
+	st.DatabaseEnabled = PostgresEnabled()
+	if st.DatabaseEnabled {
+		st.Database = probe("database", "falconpulsar-postgres")
 	}
 	cli := NewAPIClient()
 	cli.HTTP.Timeout = 2 * time.Second
@@ -683,6 +780,30 @@ func Poll(ctx context.Context) Status {
 		st.APIHealthy = true
 	}
 	return st
+}
+
+// dockerContainerState reports whether the container of that exact name is
+// running and, when it is, what Docker's health check says about it
+// ("healthy", "unhealthy", "starting", or "" for a container with no health
+// check). A container that does not exist is not running.
+func dockerContainerState(ctx context.Context, name string) (up bool, health string) {
+	cmd := exec.CommandContext(ctx, dockerPath(), "inspect", "--type", "container", "--format",
+		"{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}", name)
+	out, err := cmd.Output()
+	if err != nil {
+		return false, ""
+	}
+	return parseContainerState(string(out))
+}
+
+// parseContainerState reads the "status|health" line dockerContainerState
+// asks Docker for.
+func parseContainerState(out string) (up bool, health string) {
+	status, health, _ := strings.Cut(strings.TrimSpace(out), "|")
+	if status != "running" {
+		return false, ""
+	}
+	return true, health
 }
 
 func containerRunning(ctx context.Context, name string) bool {
