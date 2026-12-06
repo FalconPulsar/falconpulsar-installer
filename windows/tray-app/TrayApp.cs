@@ -91,6 +91,10 @@ namespace FalconPulsar.Tray
         private bool _engineRunning;
         private bool _copilotEnabled;
         private bool _copilotRunning;
+        private bool _mcpEnabled;
+        private bool _mcpRunning;
+        private bool _postgresEnabled;
+        private bool _postgresRunning;
 
         private ToolStripMenuItem _coreItem;
         private ToolStripMenuItem _uiItem;
@@ -100,6 +104,8 @@ namespace FalconPulsar.Tray
         private ToolStripMenuItem _openEngineItem;
         private ToolStripMenuItem _copilotItem;
         private ToolStripMenuItem _openCopilotItem;
+        private ToolStripMenuItem _mcpItem;
+        private ToolStripMenuItem _postgresItem;
         private ToolStripMenuItem _startItem;
         private ToolStripMenuItem _stopItem;
         private ToolStripMenuItem _restartItem;
@@ -597,6 +603,15 @@ namespace FalconPulsar.Tray
             menu.Items.Add(_apiItem);
             menu.Items.Add(_engineItem);
             menu.Items.Add(_copilotItem);
+            // The two services with no page to open. Nothing here probed
+            // them, so the menu said "Running" for a stack whose database
+            // was down. Same names and order as `fp status`.
+            _mcpItem = new ToolStripMenuItem("Outside assistant service: checking...")
+            { Visible = false };
+            _postgresItem = new ToolStripMenuItem("Database: checking...")
+            { Visible = false };
+            menu.Items.Add(_mcpItem);
+            menu.Items.Add(_postgresItem);
             menu.Items.Add(new ToolStripSeparator());
 
             // Actions
@@ -848,6 +863,8 @@ namespace FalconPulsar.Tray
             // enabling/disabling it takes effect without restarting the tray.
             _engineEnabled = EngineEnabled;
             _copilotEnabled = CopilotEnabled;
+            _mcpEnabled = McpEnabled;
+            _postgresEnabled = PostgresEnabled;
 
             // Same for the auto update-check flag: a hand-edit of .env
             // arms/disarms the timers without restarting the tray.
@@ -867,6 +884,8 @@ namespace FalconPulsar.Tray
                 // the tray accusing a running service of being down.
                 _engineRunning = await IsContainerRunning("falconpulsar-ai-engine");
                 _copilotRunning = await IsContainerRunning("falconpulsar-copilot");
+                _mcpRunning = await IsContainerRunning("falconpulsar-mcp");
+                _postgresRunning = await IsContainerRunning("falconpulsar-postgres");
                 _apiHealthy = await IsApiHealthy();
             }
             else
@@ -876,6 +895,8 @@ namespace FalconPulsar.Tray
                 _gatewayRunning = false;
                 _engineRunning = false;
                 _copilotRunning = false;
+                _mcpRunning = false;
+                _postgresRunning = false;
                 _apiHealthy = false;
             }
 
@@ -892,9 +913,12 @@ namespace FalconPulsar.Tray
                 // otherwise-healthy stack down to "partially running".
                 var allExpected = _coreRunning && _uiRunning && _gatewayRunning
                     && (!_engineEnabled || _engineRunning)
-                    && (!_copilotEnabled || _copilotRunning);
+                    && (!_copilotEnabled || _copilotRunning)
+                    && (!_mcpEnabled || _mcpRunning)
+                    && (!_postgresEnabled || _postgresRunning);
                 var anyRunning = _coreRunning || _uiRunning || _gatewayRunning
-                    || _engineRunning || _copilotRunning;
+                    || _engineRunning || _copilotRunning
+                    || _mcpRunning || _postgresRunning;
                 if (allExpected && _apiHealthy)
                     _status = StackStatus.Running;
                 else if (anyRunning)
@@ -981,6 +1005,9 @@ namespace FalconPulsar.Tray
             _openEngineItem.Visible = _engineEnabled || _engineRunning;
             _copilotItem.Visible = _copilotEnabled || _copilotRunning;
             _openCopilotItem.Visible = _copilotEnabled || _copilotRunning;
+            // Hidden while Docker is down: the two-line message stands alone.
+            _mcpItem.Visible = _dockerDaemonUp && (_mcpEnabled || _mcpRunning);
+            _postgresItem.Visible = _dockerDaemonUp && (_postgresEnabled || _postgresRunning);
 
             // Update menu items. When Docker daemon is down, show a single
             // "Docker Desktop not running" item instead of N red dots —
@@ -1014,6 +1041,10 @@ namespace FalconPulsar.Tray
                 _engineItem.Image = Dot(_engineRunning ? Color.Green : Color.Red);
                 _copilotItem.Text = _copilotRunning ? "Command Center: Running" : "Command Center: Stopped";
                 _copilotItem.Image = Dot(_copilotRunning ? Color.Green : Color.Red);
+                _mcpItem.Text = _mcpRunning ? "Outside assistant service: Running" : "Outside assistant service: Stopped";
+                _mcpItem.Image = Dot(_mcpRunning ? Color.Green : Color.Red);
+                _postgresItem.Text = _postgresRunning ? "Database: Running" : "Database: Stopped";
+                _postgresItem.Image = Dot(_postgresRunning ? Color.Green : Color.Red);
             }
 
             // Enable/disable actions based on state
@@ -2290,13 +2321,18 @@ namespace FalconPulsar.Tray
             var gwInfo = coreInfo;
             var engInfo = coreInfo;
             var copInfo = coreInfo;
+            var mcpInfo = coreInfo;
+            var pgInfo = coreInfo;
             var composeVer = "…";
             // Opted in, OR actually up. A running Command Center must not be
             // omitted from the About grid because its .env could not be read.
             bool copilot = CopilotEnabled || _copilotRunning;
+            bool mcp = McpEnabled || _mcpRunning;
+            bool postgres = PostgresEnabled || _postgresRunning;
             try
             {
                 ContainerInfo c = default, u = default, g = default, e = default, cp = default;
+                ContainerInfo mc = default, pg = default;
                 string cv = string.Empty;
                 var gather = Task.Run(() =>
                 {
@@ -2305,11 +2341,15 @@ namespace FalconPulsar.Tray
                     g  = GetContainerInfo("falconpulsar-ai-gateway");
                     e  = GetContainerInfo("falconpulsar-ai-engine");
                     if (copilot) cp = GetContainerInfo("falconpulsar-copilot");
+                    if (mcp) mc = GetContainerInfo("falconpulsar-mcp");
+                    if (postgres) pg = GetContainerInfo("falconpulsar-postgres");
                     cv = GetComposeVersion();
                 });
                 if (gather.Wait(4000))
                 {
                     coreInfo = c; uiInfo = u; gwInfo = g; engInfo = e; copInfo = cp; composeVer = cv;
+                    if (mcp) mcpInfo = mc;
+                    if (postgres) pgInfo = pg;
                 }
             }
             catch { /* leave the "…" placeholders — never let About hang */ }
@@ -2321,6 +2361,14 @@ namespace FalconPulsar.Tray
             if (copilot)
             {
                 namesList.Add("Command Center"); versList.Add(copInfo.DisplayString); oksList.Add(_copilotRunning);
+            }
+            if (mcp)
+            {
+                namesList.Add("Outside assistant service"); versList.Add(mcpInfo.DisplayString); oksList.Add(_mcpRunning);
+            }
+            if (postgres)
+            {
+                namesList.Add("Database"); versList.Add(pgInfo.DisplayString); oksList.Add(_postgresRunning);
             }
             string[] names = namesList.ToArray();
             string[] vers  = versList.ToArray();
@@ -2400,6 +2448,10 @@ namespace FalconPulsar.Tray
             // standard now, Command Center is optional) pushes the links and
             // the two footer lines down instead of overlapping the last cell.
             int gridRows = (names.Length + 1) / 2;
+            // The window was sized for three rows; a fourth pushed the last
+            // footer line past its bottom edge.
+            if (gridRows > 3)
+                aboutForm.ClientSize = new Size(540, 528 + (gridRows - 3) * rowH);
             int linksY = gridY + gridRows * rowH + 15;
             var linkData = new[] {
                 ("Documentation", "https://docs.falconpulsar.com/"),
