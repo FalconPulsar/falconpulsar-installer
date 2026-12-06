@@ -60,8 +60,8 @@
 #                       starts the next (default 20m).
 #   FP_LOG_MAX_FILE     How many log files Docker keeps for each container
 #                       (default 5). With the defaults a container's log
-#                       takes at most 100 MB; `fp update --apply` or
-#                       `fp restart` applies a change.
+#                       takes at most 100 MB. `fp start` applies a change
+#                       (it recreates the containers; `fp restart` does not).
 #
 # Compose profiles (a `docker compose up` without them does not start these;
 # the installer lists the enabled ones in COMPOSE_PROFILES in .env):
