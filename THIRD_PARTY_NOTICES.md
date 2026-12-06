@@ -28,10 +28,10 @@ not redistributed as a library.
 | github.com/rivo/uniseg | v0.4.7 | MIT |
 | github.com/spf13/cobra | v1.10.2 | Apache-2.0 |
 | github.com/spf13/pflag | v1.0.9 | BSD-3-Clause |
-| golang.org/x/crypto | v0.54.0 | BSD-3-Clause |
-| golang.org/x/sys | v0.47.0 | BSD-3-Clause |
-| golang.org/x/term | v0.45.0 | BSD-3-Clause |
-| golang.org/x/text | v0.40.0 | BSD-3-Clause |
+| golang.org/x/crypto | v0.58.0 | BSD-3-Clause |
+| golang.org/x/sys | v0.49.0 | BSD-3-Clause |
+| golang.org/x/term | v0.47.0 | BSD-3-Clause |
+| golang.org/x/text | v0.43.0 | BSD-3-Clause |
 The full text of each license is available in the corresponding module's source
 repository and in your local Go module cache
 (`$(go env GOMODCACHE)/<module>@<version>/LICENSE`). The Apache-2.0, MIT, and
