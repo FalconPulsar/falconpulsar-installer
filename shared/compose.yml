@@ -56,6 +56,12 @@
 #   FP_GATEWAY_PORT     AI Gateway port (default 7436)
 #   FP_UI_PORT          Web UI port (default 80)
 #   FP_LOG_LEVEL        debug, info, warn, error (default info)
+#   FP_LOG_MAX_SIZE     Largest size of one container log file before Docker
+#                       starts the next (default 20m).
+#   FP_LOG_MAX_FILE     How many log files Docker keeps for each container
+#                       (default 5). With the defaults a container's log
+#                       takes at most 100 MB. `fp start` applies a change
+#                       (it recreates the containers; `fp restart` does not).
 #
 # Compose profiles (a `docker compose up` without them does not start these;
 # the installer lists the enabled ones in COMPOSE_PROFILES in .env):
@@ -65,8 +71,8 @@
 #              `fp update --apply` (the upgrade removes "mcp" from
 #              COMPOSE_PROFILES and leaves it off).
 #   postgres — the stack's SQL and vector database (PostgreSQL + pgvector).
-#              Off by default: no service uses it yet. To turn it on, add
-#              "postgres" to COMPOSE_PROFILES in .env, then `fp update --apply`.
+#              The AI Gateway, the AI Engine and Command Center keep their
+#              records in it; the installer turns it on for every stack.
 #   lab      — 500-node OPC UA simulator on 127.0.0.1:4840. Not for plant
 #              hosts. From the installer git checkout:
 #                docker compose -f shared/compose.yml --profile lab up -d opcua-500
@@ -83,6 +89,18 @@
 
 name: falconpulsar
 
+# Container logs. Every service writes its log to the container's output and
+# Docker keeps it. Docker Engine's default driver on Linux, json-file, sets
+# no size limit, so a stack left to the host's default grows its logs until
+# the disk is full. Each service therefore names the driver and a limit:
+# json-file, the driver `docker logs`, `fp logs` and log collectors all read,
+# rotated at FP_LOG_MAX_SIZE with FP_LOG_MAX_FILE files kept.
+x-logging: &fp-logging
+  driver: json-file
+  options:
+    max-size: "${FP_LOG_MAX_SIZE:-20m}"
+    max-file: "${FP_LOG_MAX_FILE:-5}"
+
 services:
 
   # ── Core: time-series database, REST API, WebSocket pub/sub ──────────────
@@ -90,6 +108,7 @@ services:
     image: ${FP_REGISTRY:-falconpulsar}/core:${FP_VERSION:-latest}
     container_name: falconpulsar-core
     restart: unless-stopped
+    logging: *fp-logging
     user: "${FP_UID}:${FP_GID}"
     ports:
       - "${FP_REST_PORT:-7433}:7433"
@@ -173,6 +192,7 @@ services:
     image: ${FP_REGISTRY:-falconpulsar}/ui:${FP_VERSION:-latest}
     container_name: falconpulsar-ui
     restart: unless-stopped
+    logging: *fp-logging
     ports:
       - "${FP_UI_PORT:-80}:8080"
     environment:
@@ -212,6 +232,7 @@ services:
     image: ${FP_REGISTRY:-falconpulsar}/ai-gateway:${FP_VERSION:-latest}
     container_name: falconpulsar-ai-gateway
     restart: unless-stopped
+    logging: *fp-logging
     user: "${FP_UID}:${FP_GID}"
     ports:
       # SEC-001: bind to ${FP_GATEWAY_BIND:-127.0.0.1} by default so the
@@ -350,6 +371,7 @@ services:
     image: ${FP_REGISTRY:-falconpulsar}/ai-engine:${FP_VERSION:-latest}
     container_name: falconpulsar-ai-engine
     restart: unless-stopped
+    logging: *fp-logging
     user: "${FP_UID}:${FP_GID}"
     cap_drop: [ALL]
     security_opt:
@@ -427,6 +449,7 @@ services:
     image: ${FP_REGISTRY:-falconpulsar}/copilot:${FP_COPILOT_IMAGE_TAG:-${FP_VERSION:-latest}}
     container_name: falconpulsar-copilot
     restart: unless-stopped
+    logging: *fp-logging
     user: "${FP_UID}:${FP_GID}"
     profiles: ["copilot"]
     # No published host port — reached ONLY through the shell at /copilot/
@@ -507,6 +530,7 @@ services:
     image: ${FP_REGISTRY:-falconpulsar}/mcp:${FP_MCP_IMAGE_TAG:-${FP_VERSION:-latest}}
     container_name: falconpulsar-mcp
     restart: unless-stopped
+    logging: *fp-logging
     profiles: ["mcp"]
     read_only: true
     cap_drop: [ALL]
@@ -552,6 +576,7 @@ services:
     image: ${FP_REGISTRY:-falconpulsar}/postgres:${FP_POSTGRES_IMAGE_TAG:-latest}
     container_name: falconpulsar-postgres
     restart: unless-stopped
+    logging: *fp-logging
     read_only: true
     cap_drop: [ALL]
     security_opt:
@@ -593,6 +618,7 @@ services:
     image: falconpulsar/opcua-500:lab
     container_name: falconpulsar-opcua-500
     restart: unless-stopped
+    logging: *fp-logging
     ports:
       - "127.0.0.1:4840:4840"
     networks:

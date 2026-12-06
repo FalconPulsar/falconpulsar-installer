@@ -798,6 +798,8 @@ bold.
 | `FP_SSO_PROVIDER` | `none` | `prompts.sh`, `.env` | `none` \| `entra` \| `okta` \| `oidc` |
 | `FP_SSO_ISSUER` / `FP_SSO_CLIENT_ID` | empty | `prompts.sh`, `.env` | Optional SSO connection hints (finish in Config Hub) |
 | `FP_LOG_LEVEL` | `info` | `compose.yml` | Log level: `debug` / `info` / `warn` / `error` |
+| `FP_LOG_MAX_SIZE` | `20m` | `compose.yml` | Largest size of one container log file before Docker starts the next. Every service uses the `json-file` driver with this limit |
+| `FP_LOG_MAX_FILE` | `5` | `compose.yml` | How many log files Docker keeps for each container. With the defaults one container's log takes at most 100 MB |
 | `FP_INSTALL_MODE` | prompted | `linux/install.sh` | `docker` or `systemd` (Linux only) |
 | `FP_BIND` | `0.0.0.0` | `compose.yml` | Core bind address |
 | `FP_INIT_CONFIG` | unset | `compose.yml` | Path to `init.json` for schema/asset/datasource bootstrap |
