@@ -73,7 +73,7 @@ type ComponentUpdateStatus struct {
 	RemoteDigest string `json:"remote_digest,omitempty"`
 	// True iff both digests resolved AND they differ.
 	UpdateAvailable bool `json:"update_available"`
-	// Categorized failure (auth | unreachable | not_found | tls | other)
+	// Categorized failure (rate_limited | auth | unreachable | not_found | tls | other)
 	// when the remote digest couldn't be resolved. Empty on success.
 	ErrorKind string `json:"error_kind,omitempty"`
 	// Human-readable error message (raw) for diagnostics. Empty on success.
@@ -538,6 +538,7 @@ func repoDigestFor(ctx context.Context, imageRefOrSHA, expectedRepo string) stri
 //     (~/.docker/config.json), no need to reimplement registry HTTP.
 //
 // On failure returns ("", kind, raw-error). `kind` is one of:
+//   - "rate_limited" — 429, the registry is limiting this address
 //   - "auth"        — 401/403 from registry
 //   - "unreachable" — DNS/connection/timeout
 //   - "not_found"   — 404, image or tag missing
@@ -566,6 +567,10 @@ func remoteManifestDigest(ctx context.Context, ref string) (digest, kind, raw st
 func classifyRegistryError(s string) string {
 	low := strings.ToLower(s)
 	switch {
+	case strings.Contains(low, "toomanyrequests") ||
+		strings.Contains(low, "too many requests") ||
+		strings.Contains(low, ": 429"):
+		return "rate_limited"
 	case strings.Contains(low, "unauthorized") || strings.Contains(low, "authentication required"):
 		return "auth"
 	case strings.Contains(low, "manifest unknown") || strings.Contains(low, "not found"):

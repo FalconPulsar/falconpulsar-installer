@@ -43,6 +43,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var gatewayRunning = false
     private var engineRunning = false
     private var copilotRunning = false
+    private var mcpRunning = false
+    private var postgresRunning = false
     private var dockerDaemonUp = false
     private var apiHealthy = false
     private var status: StackStatus = .unknown
@@ -149,6 +151,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let copilotStatus = NSMenuItem(title: "Command Center: checking...", action: nil, keyEquivalent: "")
         copilotStatus.isHidden = !copilotEnabled
         menu.addItem(copilotStatus)
+        // The two services with no page to open. They were probed by nothing
+        // here, so the menu said "Running" for a stack whose database was
+        // down. Same names and order as `fp status`.
+        let mcpStatus = NSMenuItem(title: "Outside assistant service: checking...", action: nil, keyEquivalent: "")
+        mcpStatus.isHidden = !mcpEnabled
+        menu.addItem(mcpStatus)
+        let dbStatus = NSMenuItem(title: "Database: checking...", action: nil, keyEquivalent: "")
+        dbStatus.isHidden = !postgresEnabled
+        menu.addItem(dbStatus)
         menu.addItem(.separator())
 
         let openUI = NSMenuItem(title: "Open FalconPulsar", action: #selector(openWebUI), keyEquivalent: "o")
@@ -337,10 +348,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // because its .env could not be read. Mirrors TrayApp.cs.
         let engineOn = engineEnabled || engineRunning
         let copilotOn = copilotEnabled || copilotRunning
+        let mcpOn = mcpEnabled || mcpRunning
+        let postgresOn = postgresEnabled || postgresRunning
+        // Rows 2-5 (Core, Web UI, AI Capabilities, REST API) always show; the
+        // Docker-down branch below hides all but the first two.
+        for i in 2...5 { menu.item(at: i)?.isHidden = false }
         menu.item(at: 6)?.isHidden = !engineOn     // AI Engine status row
         menu.item(at: 7)?.isHidden = !copilotOn    // Command Center status row
-        menu.item(at: 10)?.isHidden = !engineOn    // Open AI Engine
-        menu.item(at: 11)?.isHidden = !copilotOn   // Open Command Center
+        menu.item(at: 8)?.isHidden = !mcpOn        // Outside assistant service status row
+        menu.item(at: 9)?.isHidden = !postgresOn   // Database status row
+        menu.item(at: 12)?.isHidden = !engineOn    // Open AI Engine
+        menu.item(at: 13)?.isHidden = !copilotOn   // Open Command Center
 
         // Auto-update-check checkmark follows .env on every pass too, so a
         // hand-edited FP_UPDATE_CHECK_AUTO takes effect without an app
@@ -365,10 +383,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 "",
                 "",
                 "",
+                "",
+                "",
                 ""
             ]
-            for i in 0..<6 {
+            for i in 0..<8 {
                 guard let item = menu.item(at: i + 2) else { continue }
+                // Only the two lines of the message show; the rest used to
+                // stay as blank rows.
+                item.isHidden = i >= 2
                 let attr = NSMutableAttributedString()
                 if i == 0 {
                     attr.append(NSAttributedString(
@@ -381,20 +404,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     attributes: [.font: NSFont.systemFont(ofSize: 13)]))
                 item.attributedTitle = attr
             }
-            menu.item(at: 12)?.isEnabled = false
-            menu.item(at: 13)?.isEnabled = false
             menu.item(at: 14)?.isEnabled = false
+            menu.item(at: 15)?.isEnabled = false
+            menu.item(at: 16)?.isEnabled = false
             return
         }
 
-        // Status items are at indices 2-7 (after header + separator)
+        // Status items are at indices 2-9 (after header + separator)
         let statuses: [(Bool, String)] = [
             (coreRunning, "Core"),
             (uiRunning, "Web UI"),
             (gatewayRunning, "AI Capabilities"),
             (apiHealthy, "REST API"),
             (engineRunning, "AI Engine"),
-            (copilotRunning, "Command Center")
+            (copilotRunning, "Command Center"),
+            (mcpRunning, "Outside assistant service"),
+            (postgresRunning, "Database")
         ]
 
         for (i, (running, name)) in statuses.enumerated() {
@@ -416,11 +441,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             item.attributedTitle = attributed
         }
 
-        // Enable/disable Start/Stop/Restart (indices 12, 13, 14 — after the 6
+        // Enable/disable Start/Stop/Restart (indices 14, 15, 16 — after the 8
         // status rows + separator + Open Web UI/AI Engine/Command Center)
-        menu.item(at: 12)?.isEnabled = status != .running        // Start
-        menu.item(at: 13)?.isEnabled = status != .stopped         // Stop
-        menu.item(at: 14)?.isEnabled = status != .stopped        // Restart
+        menu.item(at: 14)?.isEnabled = status != .running        // Start
+        menu.item(at: 15)?.isEnabled = status != .stopped         // Stop
+        menu.item(at: 16)?.isEnabled = status != .stopped        // Restart
     }
 
     // MARK: - Status Icon
@@ -584,6 +609,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // app restart.
         let engineExpected = self.engineEnabled
         let copilotExpected = self.copilotEnabled
+        let mcpExpected = self.mcpEnabled
+        let postgresExpected = self.postgresEnabled
 
         if self.dockerDaemonUp {
             // Probed REGARDLESS of the .env flag: the flag decides what
@@ -595,7 +622,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                   let ui = self.isContainerRunning("falconpulsar-ui"),
                   let gateway = self.isContainerRunning("falconpulsar-ai-gateway"),
                   let engine = self.isContainerRunning("falconpulsar-ai-engine"),
-                  let copilot = self.isContainerRunning("falconpulsar-copilot") else {
+                  let copilot = self.isContainerRunning("falconpulsar-copilot"),
+                  let mcp = self.isContainerRunning("falconpulsar-mcp"),
+                  let postgres = self.isContainerRunning("falconpulsar-postgres") else {
                 publish(.notAnswering)
                 return
             }
@@ -604,6 +633,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.gatewayRunning = gateway
             self.engineRunning = engine
             self.copilotRunning = copilot
+            self.mcpRunning = mcp
+            self.postgresRunning = postgres
             self.apiHealthy = self.isAPIHealthy()
         } else {
             self.coreRunning = false
@@ -611,6 +642,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.gatewayRunning = false
             self.engineRunning = false
             self.copilotRunning = false
+            self.mcpRunning = false
+            self.postgresRunning = false
             self.apiHealthy = false
         }
 
@@ -620,8 +653,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let allExpectedRunning = self.coreRunning && self.uiRunning && self.gatewayRunning
                 && (!engineExpected || self.engineRunning)
                 && (!copilotExpected || self.copilotRunning)
+                && (!mcpExpected || self.mcpRunning)
+                && (!postgresExpected || self.postgresRunning)
             let anyRunning = self.coreRunning || self.uiRunning || self.gatewayRunning
                 || self.engineRunning || self.copilotRunning
+                || self.mcpRunning || self.postgresRunning
             if allExpectedRunning && self.apiHealthy {
                 publish(.running)
             } else if allExpectedRunning {
@@ -1595,7 +1631,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let w: CGFloat = 540
         // 528 (was 480): the component grid now has a third row (AI Engine +
         // optional Command Center) below Core/Compose/Web UI/AI Capabilities.
-        let h: CGFloat = 528
+        // One more grid row (48pt) for each pair of components past six: the
+        // outside assistant service and the database are listed too.
+        let aboutCopilot = copilotEnabled || copilotRunning
+        let aboutMcp = mcpEnabled || mcpRunning
+        let aboutPostgres = postgresEnabled || postgresRunning
+        let componentCount = 5 + (aboutCopilot ? 1 : 0) + (aboutMcp ? 1 : 0) + (aboutPostgres ? 1 : 0)
+        let gridRows = (componentCount + 1) / 2
+        let h: CGFloat = 528 + CGFloat(max(0, gridRows - 3)) * 48
         let aboutWindow = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: w, height: h),
             styleMask: [.titled, .closable, .fullSizeContentView],
@@ -1697,9 +1740,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ]
         // Opted in, OR actually up. A running Command Center must not be
         // omitted from the grid because its .env could not be read.
-        if copilotEnabled || copilotRunning {
+        if aboutCopilot {
             components.append(("Command Center",
                 getContainerInfo("falconpulsar-copilot").displayString, copilotRunning))
+        }
+        if aboutMcp {
+            components.append(("Outside assistant service",
+                getContainerInfo("falconpulsar-mcp").displayString, mcpRunning))
+        }
+        if aboutPostgres {
+            components.append(("Database",
+                getContainerInfo("falconpulsar-postgres").displayString, postgresRunning))
         }
 
         // 2x2 grid of 2-line cells. Each cell:
@@ -1764,7 +1815,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // so that bumping rowH (cell height) automatically pushes the
         // links down without us having to remember to update this constant
         // too. Bottom of last row = gridY - rowH; links sit ~37px below.
-        let linksY = (gridY - 2 * rowH) - 37
+        let linksY = (gridY - CGFloat(max(3, gridRows) - 1) * rowH) - 37
         let linkData: [(String, String)] = [
             ("Documentation", "https://docs.falconpulsar.com/"),
             ("Release Notes", "https://github.com/FalconPulsar/falconpulsar-installer/releases"),

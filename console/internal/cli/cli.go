@@ -98,50 +98,37 @@ func cmdStatus() *cobra.Command {
 	var asJSON bool
 	c := &cobra.Command{
 		Use:   "status",
-		Short: "Show stack status (Core, UI, AI Capabilities, REST API)",
+		Short: "Show the status of every service the stack runs",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st := actions.Poll(context.Background())
 			aiIncomplete := actions.AISetupIncomplete()
 			if asJSON {
 				enc := json.NewEncoder(os.Stdout)
 				enc.SetIndent("", "  ")
-				payload := map[string]any{
-					"core":                st.Core,
-					"ui":                  st.UI,
-					"gateway":             st.Gateway,
-					"api":                 st.APIHealthy,
-					"aggregate":           st.Aggregate(),
-					"ai_setup_incomplete": aiIncomplete,
-				}
-				// Key only present on engine-enabled installs so existing
-				// consumers see byte-identical output when disabled.
-				if st.EngineEnabled {
-					payload["engine"] = st.Engine
-				}
-				if st.CopilotEnabled {
-					payload["copilot"] = st.Copilot
-				}
+				payload := statusPayload(st, aiIncomplete)
 				return enc.Encode(payload)
 			}
-			printRow := func(name string, ok bool, note string) {
-				mark := colorText("✗", colorRed)
-				state := colorText("stopped", colorRed)
-				if ok {
-					mark = colorText("✓", colorGreen)
-					state = colorText("running", colorGreen)
-				}
-				fmt.Printf("  %s  %-12s %s  %s\n", mark, name, state, note)
-			}
 			fmt.Println("FalconPulsar status:")
-			printRow("Core", st.Core, "")
-			printRow("Web UI", st.UI, actions.UIURL())
-			printRow("AI Capabilities", st.Gateway, "")
-			printRow("REST API", st.APIHealthy, actions.RestURL())
-			if st.EngineEnabled {
-				printRow("AI Engine", st.Engine, actions.EngineURL())
+			nameW := 0
+			for _, r := range st.Services() {
+				if len(r.Name) > nameW {
+					nameW = len(r.Name)
+				}
 			}
-			if st.CopilotEnabled {
-				printRow("Command Center", st.Copilot, actions.CopilotURL())
+			for _, r := range st.Services() {
+				mark, colour := "✓", colorGreen
+				switch r.State {
+				case actions.StateStopped:
+					mark, colour = "✗", colorRed
+				case actions.StateUnhealthy, actions.StateStarting:
+					mark, colour = "!", colorYellow
+				}
+				note := r.Note
+				if r.Key == "core" || r.Key == "gateway" {
+					note = "" // as before: no address is printed for these two
+				}
+				fmt.Printf("  %s  %-*s %s  %s\n", colorText(mark, colour), nameW, r.Name,
+					colorText(fmt.Sprintf("%-9s", r.State), colour), note)
 			}
 			fmt.Printf("\nAggregate: %s\n", st.Aggregate())
 			if aiIncomplete {
@@ -164,6 +151,40 @@ func cmdStatus() *cobra.Command {
 	}
 	c.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON")
 	return c
+}
+
+// statusPayload is what `fp status --json` prints. The keys an older fp
+// printed keep their meaning (true = the container is up); "mcp" and
+// "database" are present when the install runs those services, and
+// "unhealthy" lists the services that are up but failing Docker's health
+// check — the reason "aggregate" can be "partial" with every key true.
+func statusPayload(st actions.Status, aiIncomplete bool) map[string]any {
+	payload := map[string]any{
+		"core":                st.Core,
+		"ui":                  st.UI,
+		"gateway":             st.Gateway,
+		"api":                 st.APIHealthy,
+		"aggregate":           st.Aggregate(),
+		"ai_setup_incomplete": aiIncomplete,
+	}
+	// Keys only present when the install runs the service, so a consumer
+	// can tell "off" from "stopped".
+	if st.EngineEnabled {
+		payload["engine"] = st.Engine
+	}
+	if st.CopilotEnabled {
+		payload["copilot"] = st.Copilot
+	}
+	if st.MCPEnabled {
+		payload["mcp"] = st.MCP
+	}
+	if st.DatabaseEnabled {
+		payload["database"] = st.Database
+	}
+	if u := st.Unhealthy(); len(u) > 0 {
+		payload["unhealthy"] = u
+	}
+	return payload
 }
 
 func cmdStart() *cobra.Command {
@@ -939,28 +960,29 @@ func cmdUpdate() *cobra.Command {
 				return enc.Encode(res)
 			}
 			fmt.Printf("Registry: %s   Tag: %s\n\n", res.Registry, res.Tag)
+			nameW := res.NameWidth()
 			for _, comp := range res.Components {
 				switch {
 				case comp.ErrorKind != "":
-					fmt.Printf("  %s  %-18s registry error (%s)\n",
-						colorText("?", colorYellow), comp.Name, comp.ErrorKind)
-					if comp.Error != "" {
-						fmt.Printf("       %s\n", truncate(comp.Error, 120))
+					fmt.Printf("  %s  %-*s registry error (%s)\n",
+						colorText("?", colorYellow), nameW, comp.Name, comp.ErrorKind)
+					if reason := actions.RegistryErrorReason(comp.Error); reason != "" {
+						fmt.Printf("       %s\n", reason)
 					}
 				case len(comp.NeedsInstaller) > 0:
-					fmt.Printf("  %s  %-18s update available, but it needs a newer installer (%s)\n",
-						colorText("!", colorYellow), comp.Name, strings.Join(comp.NeedsInstaller, ", "))
+					fmt.Printf("  %s  %-*s update available, but it needs a newer installer (%s)\n",
+						colorText("!", colorYellow), nameW, comp.Name, strings.Join(comp.NeedsInstaller, ", "))
 				case comp.UpdateAvailable:
-					fmt.Printf("  %s  %-18s update available\n",
-						colorText("↑", colorGreen), comp.Name)
+					fmt.Printf("  %s  %-*s update available\n",
+						colorText("↑", colorGreen), nameW, comp.Name)
 					fmt.Printf("       local:  %s\n", shortDigest(comp.LocalDigest))
 					fmt.Printf("       remote: %s\n", shortDigest(comp.RemoteDigest))
 				case comp.LocalDigest == "":
-					fmt.Printf("  %s  %-18s container not running\n",
-						colorText("–", colorYellow), comp.Name)
+					fmt.Printf("  %s  %-*s container not running\n",
+						colorText("–", colorYellow), nameW, comp.Name)
 				default:
-					fmt.Printf("  %s  %-18s up to date\n",
-						colorText("✓", colorGreen), comp.Name)
+					fmt.Printf("  %s  %-*s up to date\n",
+						colorText("✓", colorGreen), nameW, comp.Name)
 				}
 			}
 			// Host components (fp CLI) are checked against the published
@@ -971,22 +993,31 @@ func cmdUpdate() *cobra.Command {
 			for _, host := range res.HostComponents {
 				switch {
 				case host.ErrorKind != "":
-					fmt.Printf("  %s  %-18s %s\n",
-						colorText("?", colorYellow), host.Name, host.Error)
+					fmt.Printf("  %s  %-*s %s\n",
+						colorText("?", colorYellow), nameW, host.Name, host.Error)
 				case host.UpdateAvailable:
-					fmt.Printf("  %s  %-18s update available: v%s (installed v%s)\n",
-						colorText("↑", colorGreen), host.Name, host.LatestVersion, host.InstalledVersion)
+					fmt.Printf("  %s  %-*s update available: v%s (installed v%s)\n",
+						colorText("↑", colorGreen), nameW, host.Name, host.LatestVersion, host.InstalledVersion)
 					fmt.Printf("       download: %s\n", res.InstallerReleaseURL)
 					fmt.Println("       run the latest installer's Upgrade to update host components")
 				default:
-					fmt.Printf("  %s  %-18s up to date (v%s)\n",
-						colorText("✓", colorGreen), host.Name, host.InstalledVersion)
+					fmt.Printf("  %s  %-*s up to date (v%s)\n",
+						colorText("✓", colorGreen), nameW, host.Name, host.InstalledVersion)
 				}
 			}
 			fmt.Println()
 			switch {
 			case res.AnyError:
-				fmt.Println("One or more registry probes failed. Check connectivity / credentials.")
+				fmt.Println("One or more registry probes failed.")
+				if _, raw := res.FirstError(); raw != "" {
+					fmt.Println("First error:")
+					for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+						fmt.Printf("  %s\n", line)
+					}
+				}
+				for _, kind := range res.ErrorKinds() {
+					fmt.Println(actions.RegistryAdvice(kind))
+				}
 				os.Exit(2)
 			case res.InstallerTooOld:
 				fmt.Println("An update is available, but it needs a newer installer than the one on this machine.")
@@ -1177,6 +1208,12 @@ func cmdAbout() *cobra.Command {
 			fmt.Printf("  AI Engine       %s\n", actions.GetContainerInfo(ctx, "falconpulsar-ai-engine").DisplayString())
 			if actions.CopilotEnabled() {
 				fmt.Printf("  Command Center  %s\n", actions.GetContainerInfo(ctx, "falconpulsar-copilot").DisplayString())
+			}
+			if actions.MCPEnabled() {
+				fmt.Printf("  Outside assist. %s\n", actions.GetContainerInfo(ctx, "falconpulsar-mcp").DisplayString())
+			}
+			if actions.PostgresEnabled() {
+				fmt.Printf("  Database        %s\n", actions.GetContainerInfo(ctx, "falconpulsar-postgres").DisplayString())
 			}
 			fmt.Printf("  Compose         %s\n", actions.GetComposeVersion(ctx))
 			fmt.Println()
