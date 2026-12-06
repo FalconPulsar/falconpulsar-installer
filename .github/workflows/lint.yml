@@ -178,6 +178,19 @@ jobs:
           FP_DATA_DIR=/tmp/fp-ci FP_UID=1000 FP_GID=1000 \
             docker compose config --services | grep -qx postgres || \
             { echo "postgres must be a standard service (no profile)"; exit 1; }
+          # Every service names the log driver and a size limit. Without
+          # them Docker Engine's default on Linux keeps every line, and the
+          # logs grow until the disk is full. A new service that leaves the
+          # limit out fails here.
+          FP_ADMIN_PASS=ci-validation FP_DATA_DIR=/tmp/fp-ci FP_UID=1000 FP_GID=1000 \
+            docker compose --profile copilot --profile mcp --profile lab config --format json \
+            | jq -e '[.services | to_entries[]
+                      | select(.value.logging.driver != "json-file"
+                               or .value.logging.options["max-size"] != "20m"
+                               or .value.logging.options["max-file"] != "5")
+                      | .key] as $bad
+                     | if ($bad | length) == 0 then true
+                       else ("no log limit on: " + ($bad | join(", ")) | halt_error(1)) end' >/dev/null
 
   version-sync:
     name: version sites match VERSION
