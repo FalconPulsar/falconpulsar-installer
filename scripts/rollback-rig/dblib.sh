@@ -67,6 +67,7 @@ FP_PG_ADMIN_PASSWORD=$(openssl rand -hex 24)
 FP_PG_GATEWAY_PASSWORD=$(openssl rand -hex 24)
 FP_PG_ENGINE_PASSWORD=$(openssl rand -hex 24)
 FP_PG_COPILOT_PASSWORD=$(openssl rand -hex 24)
+FP_PG_VIEWER_PASSWORD=$(openssl rand -hex 24)
 FP_COOKIE_SECURE=false
 FP_GATEWAY_WORKERS=1
 FP_UPDATE_MODE=manual

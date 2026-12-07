@@ -1081,6 +1081,9 @@ FP_PG_ADMIN_PASSWORD=${FP_PG_ADMIN_PASSWORD}
 FP_PG_GATEWAY_PASSWORD=${FP_PG_GATEWAY_PASSWORD}
 FP_PG_ENGINE_PASSWORD=${FP_PG_ENGINE_PASSWORD}
 FP_PG_COPILOT_PASSWORD=${FP_PG_COPILOT_PASSWORD}
+# The read-only login an administrator looks at this data with, from the
+# Workbench. Only the database and the AI Engine receive it.
+FP_PG_VIEWER_PASSWORD=${FP_PG_VIEWER_PASSWORD}
 # HMAC secret for AI Gateway write-confirmation IDs (multi-worker).
 FP_CONFIRM_SECRET=${FP_CONFIRM_SECRET}
 FP_CC_MACHINE_KEY=${FP_CC_MACHINE_KEY}

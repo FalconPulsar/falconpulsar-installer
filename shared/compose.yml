@@ -400,6 +400,10 @@ services:
       # in /data/db, and keeps that file under a new name.
       FP_PG_ENGINE_PASSWORD: ${FP_PG_ENGINE_PASSWORD:-}
       FP_PG_HOST: postgres
+      # The database's read-only login. With it the Engine offers
+      # administrators one built-in connection, "FalconPulsar database", in
+      # the Workbench; without it there is no such connection.
+      FP_PG_VIEWER_PASSWORD: ${FP_PG_VIEWER_PASSWORD:-}
       # As for Copilot: sets this surface's `frame-ancestors` and the
       # <meta name="fp-shell-origin"> the embedded page reads to decide which
       # parent may hand it a session. See the note on the ui service.
@@ -593,6 +597,7 @@ services:
       FP_PG_GATEWAY_PASSWORD: ${FP_PG_GATEWAY_PASSWORD:-}
       FP_PG_ENGINE_PASSWORD: ${FP_PG_ENGINE_PASSWORD:-}
       FP_PG_COPILOT_PASSWORD: ${FP_PG_COPILOT_PASSWORD:-}
+      FP_PG_VIEWER_PASSWORD: ${FP_PG_VIEWER_PASSWORD:-}
     volumes:
       - postgres-data:/var/lib/postgresql/data
     tmpfs:

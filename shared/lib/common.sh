@@ -651,11 +651,12 @@ fp_random_secret() {
     fi
 }
 
-# The database's four logins: the administrator
-# and one per service. The database applies them from .env on every start,
+# The database's five logins: the administrator, one per service, and the
+# viewer (read-only, for an administrator to look at the data from the
+# Workbench; the AI Engine holds its password). The database applies them from .env on every start,
 # and each service reads its own from the same .env. A value once written
 # is kept: replacing it would leave the two disagreeing until both restart.
-FP_PG_PASSWORD_VARS="FP_PG_ADMIN_PASSWORD FP_PG_GATEWAY_PASSWORD FP_PG_ENGINE_PASSWORD FP_PG_COPILOT_PASSWORD"
+FP_PG_PASSWORD_VARS="FP_PG_ADMIN_PASSWORD FP_PG_GATEWAY_PASSWORD FP_PG_ENGINE_PASSWORD FP_PG_COPILOT_PASSWORD FP_PG_VIEWER_PASSWORD"
 
 # fp_resolve_pg_passwords <env-file>
 # Sets each variable in FP_PG_PASSWORD_VARS: a value already in the

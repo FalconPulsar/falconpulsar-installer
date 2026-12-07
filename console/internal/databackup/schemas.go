@@ -238,7 +238,12 @@ func RestoreServiceSchemas(ctx context.Context, e Env, dump io.Reader, schemas [
 		asides[s] = a
 	}
 
-	argv := []string{"pg_restore", "--exit-on-error", "--single-transaction", "--dbname=" + postgresDB}
+	// --no-privileges: the dump carries the grants of the read-only viewer
+	// login, and a database without that login (an installation from before
+	// it) would refuse them and, with --exit-on-error, the whole restore. The
+	// tables' owners come from the dump; the database gives the viewer its
+	// grants again as each table is created.
+	argv := []string{"pg_restore", "--exit-on-error", "--single-transaction", "--no-privileges", "--dbname=" + postgresDB}
 	for _, s := range schemas {
 		argv = append(argv, "--schema="+s)
 	}

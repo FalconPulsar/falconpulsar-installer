@@ -1073,6 +1073,7 @@ namespace FalconPulsar.Tray
             // target's (it takes new ones only on its next start), so they are kept.
             "FP_PG_ADMIN_PASSWORD", "FP_PG_GATEWAY_PASSWORD",
             "FP_PG_ENGINE_PASSWORD", "FP_PG_COPILOT_PASSWORD",
+            "FP_PG_VIEWER_PASSWORD",
         };
 
         // Portable secrets the backup's .env normally carries (its value wins),

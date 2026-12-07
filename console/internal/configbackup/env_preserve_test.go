@@ -303,7 +303,7 @@ func TestSanitizeKeepsTargetMCPTokenWhenBackupLacksIt(t *testing.T) {
 // is locked out of the database that is already there. A target with none
 // (the database was never set up there) takes the backup's.
 func TestSanitizeKeepsTargetDatabasePasswords(t *testing.T) {
-	keys := []string{"FP_PG_ADMIN_PASSWORD", "FP_PG_GATEWAY_PASSWORD", "FP_PG_ENGINE_PASSWORD", "FP_PG_COPILOT_PASSWORD"}
+	keys := []string{"FP_PG_ADMIN_PASSWORD", "FP_PG_GATEWAY_PASSWORD", "FP_PG_ENGINE_PASSWORD", "FP_PG_COPILOT_PASSWORD", "FP_PG_VIEWER_PASSWORD"}
 	backup := ""
 	for _, k := range keys {
 		backup += k + "=from-backup\n"
