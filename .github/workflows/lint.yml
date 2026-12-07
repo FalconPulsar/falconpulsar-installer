@@ -68,7 +68,6 @@ jobs:
             macos/build-dmg.sh \
             macos/pkg/build-pkg.sh \
             macos/installer-app/statecheck/run.sh \
-            scripts/sync-version.sh \
             scripts/sync-icons.sh \
             shared/lib/common.sh \
             shared/lib/checks.sh \
@@ -191,20 +190,6 @@ jobs:
                       | .key] as $bad
                      | if ($bad | length) == 0 then true
                        else ("no log limit on: " + ($bad | join(", ")) | halt_error(1)) end' >/dev/null
-
-  version-sync:
-    name: version sites match VERSION
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Run sync-version.sh in check mode
-        # The VERSION file at the repo root is the single source of truth.
-        # scripts/sync-version.sh propagates it into every hardcoded site
-        # (Go const, Swift menu titles, C# tray header, installer.iss, etc).
-        # --check exits non-zero if any site has drifted, so a forgotten
-        # version bump can never reach main.
-        run: scripts/sync-version.sh --check
 
   macos-swift:
     name: macOS apps compile
@@ -403,8 +388,7 @@ jobs:
         # which stops being true the moment one generated file is edited
         # by hand or the source changes without a regeneration.
         #
-        # Same guard sync-version.sh provides for VERSION, and it also
-        # validates icons.def itself: both renderers accept only absolute
+        # It also validates icons.def itself: both renderers accept only absolute
         # M/L/C/Z, so a stray arc or a bad mode is rejected here, where the
         # error can name the line, rather than becoming a malformed literal
         # in two languages.

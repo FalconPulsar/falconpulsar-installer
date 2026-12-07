@@ -54,7 +54,7 @@
 #
 # Change this file, run `scripts/sync-icons.sh`, and BOTH platforms update.
 # CI runs `scripts/sync-icons.sh --check` and fails if the generated files
-# have drifted, the same guard `sync-version.sh` provides for VERSION.
+# have drifted.
 # `scripts/preview-icons.swift` renders a contact sheet — look at it before
 # committing. That is the whole reason this indirection is worth having.
 

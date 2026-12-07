@@ -16,9 +16,9 @@ import (
 )
 
 // The manifest names the fp that wrote the backup. It used to carry a literal
-// rewritten from the VERSION file, which a release build never touches (the
-// tag is linked into cli.Version only), so every released fp wrote the same
-// stale version whatever it was.
+// of its own, which a release build never touches (the tag is linked into
+// cli.Version only), so every released fp wrote the same stale version
+// whatever it was.
 func TestExportManifestCarriesTheBuildVersion(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("FP_HOME", home)

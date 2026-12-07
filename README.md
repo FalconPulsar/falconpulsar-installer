@@ -358,7 +358,6 @@ falconpulsar-installer/
 shellcheck -x -P shared/lib -e SC1091 \
     linux/install.sh linux/uninstall.sh linux/bootstrap.sh \
     macos/install.sh macos/uninstall.sh \
-    scripts/sync-version.sh \
     shared/lib/common.sh shared/lib/checks.sh shared/lib/prompts.sh \
     shared/lib/bootstrap.sh shared/lib/registry_auth.sh shared/lib/auth.sh \
     shared/lib/fpcli.sh shared/lib/existing.sh

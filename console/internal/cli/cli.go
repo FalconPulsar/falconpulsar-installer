@@ -36,13 +36,11 @@ import (
 //
 //	go build -ldflags="-X github.com/falconpulsar/falconpulsar-installer/console/internal/cli.Version=0.1.4-alpha.5" ...
 //
-// The literal default is kept in sync with the repo-root VERSION file
-// by scripts/sync-version.sh (CI lint enforces no drift). CI release
-// builds override this via ldflags so the published binary reports
-// the actual git tag; unstamped local builds (`go run ./cmd/fp`) fall
-// back to whatever this literal currently says — slightly stale but
-// not misleading.
-var Version = "0.1.4-alpha.112"
+// The tag is the only source of a release's version: every published
+// binary is stamped from it. The default below is what an unstamped
+// local build (`go run ./cmd/fp`) reports, and deliberately names no
+// release, so it cannot go stale or pass for one.
+var Version = "0.0.0-dev"
 
 // A backup's manifest names the fp that wrote it: this version, as linked.
 func init() { configbackup.Version = Version }
