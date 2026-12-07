@@ -2569,18 +2569,6 @@ begin
   end;
 end;
 
-// Forward the credentials to the [Run] section via {code:GetAdminUser} /
-// {code:GetAdminPass} parameter substitution.
-function GetAdminUser(Param: String): String;
-begin
-  Result := CredUserEdit.Text;
-end;
-
-function GetAdminPass(Param: String): String;
-begin
-  Result := CredPassEdit.Text;
-end;
-
 function GetLogPath(Param: String): String;
 begin
   Result := GetInstallLogPath();
