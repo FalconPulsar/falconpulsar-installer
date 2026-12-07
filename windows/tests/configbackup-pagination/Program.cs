@@ -28,6 +28,7 @@ internal static class Program
         try
         {
             await SeriesImportResults();
+            TargetPathsOnImport(isolatedHome);
             await Success("default offset advances by item count",
                 ["{\"series\":[{\"id\":1},{\"id\":2}],\"has_more\":true}",
                  "{\"series\":[{\"id\":3}],\"has_more\":true}",
@@ -111,6 +112,51 @@ internal static class Program
             Require(handler.Requests[i].PathAndQuery == $"{path}{separator}limit=1000&offset={offsets[i]}",
                 name + ": wrong pagination query at page " + i);
         passed++;
+    }
+
+    // An import keeps the paths of the machine it runs on, written or not: a
+    // target .env that omits a data directory must not adopt the backup's.
+    private static void TargetPathsOnImport(string dir)
+    {
+        string envPath = Path.Combine(dir, "target.env");
+
+        File.WriteAllText(envPath, "FP_ADMIN_USER=admin\nFP_UID=1000\n");
+        var kept = ConfigBackup.PreservedEnvForImport(envPath, "/home/operator/falconpulsar");
+        var expected = new (string Key, string Value)[] {
+            ("FP_HOME", "/home/operator/falconpulsar"),
+            ("FP_DATA_DIR", "/home/operator/falconpulsar/data"),
+            ("FP_GATEWAY_DATA_DIR", "/home/operator/falconpulsar/ai-gateway-data"),
+            ("FP_ENGINE_DATA_DIR", "/home/operator/falconpulsar/ai-engine-data"),
+            ("FP_COPILOT_DATA_DIR", "/home/operator/falconpulsar/copilot-data"),
+            ("FP_GATEWAY_CONFIG", "/home/operator/falconpulsar/gateway.yaml"),
+            ("FP_UID", "1000"),
+        };
+        foreach (var (key, value) in expected)
+        {
+            Require(kept.TryGetValue(key, out var got) && got == value,
+                $"import: the target's {key} is not kept when its .env omits it (got '{got}')");
+            passed++;
+        }
+        Require(!kept.ContainsKey("FP_ADMIN_USER"), "import: a portable key was kept from the target");
+        passed++;
+
+        // What the target wrote wins, and the unwritten ones follow its data directory.
+        File.WriteAllText(envPath,
+            "FP_DATA_DIR=/srv/stack/data\nFP_GATEWAY_DATA_DIR=/mnt/models/gateway\nFP_ENGINE_DATA_DIR=\n");
+        kept = ConfigBackup.PreservedEnvForImport(envPath, "/home/operator/falconpulsar");
+        Require(kept["FP_DATA_DIR"] == "/srv/stack/data", "import: a written FP_DATA_DIR was replaced");
+        Require(kept["FP_GATEWAY_DATA_DIR"] == "/mnt/models/gateway", "import: a written FP_GATEWAY_DATA_DIR was replaced");
+        Require(kept["FP_ENGINE_DATA_DIR"] == "/srv/stack/ai-engine-data", "import: an empty FP_ENGINE_DATA_DIR did not take the target's default");
+        Require(kept["FP_COPILOT_DATA_DIR"] == "/srv/stack/copilot-data", "import: FP_COPILOT_DATA_DIR does not follow the target's data directory");
+        passed += 4;
+
+        // With no install directory inside the distro there is no default to
+        // give: only what the .env writes is kept, as before.
+        kept = ConfigBackup.PreservedEnvForImport(envPath, "");
+        Require(!kept.ContainsKey("FP_HOME") && !kept.ContainsKey("FP_COPILOT_DATA_DIR"),
+            "import: defaults were invented without an install directory");
+        passed++;
+        File.Delete(envPath);
     }
 
     private static async Task SeriesImportResults()
