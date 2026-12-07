@@ -700,8 +700,12 @@ enum ConfigBackup {
                 throw error
             }
         }
+        // --no-privileges: the dump carries the grants of the read-only viewer
+        // login, and a database without that login would refuse them and, with
+        // --exit-on-error, the whole restore. The database gives the viewer its
+        // grants again as each table is created.
         let run = dockerIO(["exec", "-i", postgresContainer, "pg_restore", "--exit-on-error",
-                            "--single-transaction", "--dbname=\(postgresDB)"]
+                            "--single-transaction", "--no-privileges", "--dbname=\(postgresDB)"]
                            + schemas.map { "--schema=\($0)" }, stdinPath: dumpPath)
         guard run.status == 0 else {
             undo()

@@ -750,8 +750,13 @@ namespace FalconPulsar.Tray
                 var (madeCode, madeOutput) = await RunInDistroAsync($"umask 077; : > {ShellQuote(tmp)}");
                 if (madeCode != 0) throw new BackupException(OneLine(madeOutput));
                 File.Copy(hostDump, HostPathForLinuxPath(tmp), overwrite: true);
+                // --no-privileges: the dump carries the grants of the read-only
+                // viewer login, and a database without that login would refuse
+                // them and, with --exit-on-error, the whole restore. The
+                // database gives the viewer its grants again as each table is
+                // created.
                 var (exitCode, output) = await RunInDistroAsync(
-                    $"docker exec -i {PostgresContainer} pg_restore --exit-on-error --single-transaction --dbname={PostgresDb}"
+                    $"docker exec -i {PostgresContainer} pg_restore --exit-on-error --single-transaction --no-privileges --dbname={PostgresDb}"
                     + SchemaFlags(schemas) + $" < {ShellQuote(tmp)}");
                 if (exitCode != 0) loadError = OneLine(output);
             }

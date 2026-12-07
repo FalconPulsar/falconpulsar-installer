@@ -250,6 +250,10 @@ func TestAllImplementationsHandleTheDatabaseSchemas(t *testing.T) {
 		"--exclude-table-data=engine.catalog_*",
 		"--exit-on-error",
 		"--single-transaction",
+		// The dump carries the grants of the read-only viewer login. A
+		// database without that login refuses them, and with --exit-on-error
+		// the whole restore; the database makes the grants itself.
+		"--no-privileges",
 		"db_fp-agentics.db",
 		"command-center.db",
 		"falconpulsar-ai-engine",
