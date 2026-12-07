@@ -24,7 +24,6 @@ var (
 	// Saturated blue so terminals can't quantize it into gray.
 	// This matches the FalconPulsar logo tone (darker sibling of Accent).
 	MenuBg     = tcell.NewRGBColor(0x08, 0x2F, 0x4F)
-	MenuItemBg = tcell.NewRGBColor(0x08, 0x2F, 0x4F)
 	Running    = tcell.NewRGBColor(0x22, 0xC5, 0x5E)
 	Partial    = tcell.NewRGBColor(0xF5, 0x9E, 0x0B)
 	Stopped    = tcell.NewRGBColor(0xEF, 0x44, 0x44)

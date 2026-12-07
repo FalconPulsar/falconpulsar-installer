@@ -13,7 +13,7 @@
 #      mount has 9p performance issues and the bash installer creates
 #      symlinks + 0600 files that don't survive on the NTFS layer)
 #   3. Verify Docker Hub credentials are present in the distro (the bash
-#      installer's check_dockerhub_login will catch this too, but we want
+#      installer's registry access probe will catch this too, but we want
 #      to fail fast with a clearer error if not)
 #   4. Invoke /opt/falconpulsar-installer/linux/install.sh with --mode
 #      docker --yes, passing the admin credentials via a temp env file

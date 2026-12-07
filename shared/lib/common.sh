@@ -199,11 +199,6 @@ random_password() {
 }
 
 # ── Path / OS helpers ────────────────────────────────────────────────────────
-script_dir() {
-    # Resolve the directory of the *calling* script (not this lib).
-    cd -- "$(dirname -- "${BASH_SOURCE[1]}")" && pwd
-}
-
 # Detect host OS family. Echoes one of: linux, macos, wsl, unknown.
 detect_os() {
     case "$(uname -s 2>/dev/null)" in

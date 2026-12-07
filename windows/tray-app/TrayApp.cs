@@ -443,8 +443,6 @@ namespace FalconPulsar.Tray
         // installer defaults, used when .env is missing or doesn't set them.
         private string RestPort => EnvValue("FP_REST_PORT") ?? "7433";
         private string UiPort => EnvValue("FP_UI_PORT") ?? "80";
-        private string EnginePort => EnvValue("FP_ENGINE_PORT") ?? "8085";
-        private string CopilotPort => EnvValue("FP_COPILOT_PORT") ?? "8090";
 
         // AI Engine flag. NOT an opt-out any more — the engine is a standard
         // stack service with no compose profile, and both installers force
@@ -1868,9 +1866,6 @@ namespace FalconPulsar.Tray
         /// and reaching one directly means arriving without the shell around
         /// it: no mode switcher, no alarm lane, no identity, and an app waiting
         /// on a handshake from a parent frame that is not there.
-        ///
-        /// The health polling still uses EnginePort and CopilotPort. That is a
-        /// check on the service, and belongs where the service actually lives.
         /// </summary>
         private void OpenShell(string path = "")
         {

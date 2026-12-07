@@ -858,58 +858,6 @@ enum InstallRunner {
         }
     }
 
-    private static func createAppIcon(at path: String) {
-        // Save the embedded logo as a PNG, then use sips + iconutil to
-        // create a proper .icns file that macOS uses for Login Items etc.
-        guard let logoData = Data(base64Encoded: LogoData.base64) else { return }
-
-        let tmpDir = "/tmp/falconpulsar-iconset"
-        let iconsetDir = "\(tmpDir)/AppIcon.iconset"
-        let fm = FileManager.default
-        try? fm.removeItem(atPath: tmpDir)
-        try? fm.createDirectory(atPath: iconsetDir, withIntermediateDirectories: true)
-
-        // Write the source PNG
-        let srcPng = "\(tmpDir)/icon-src.png"
-        try? logoData.write(to: URL(fileURLWithPath: srcPng))
-
-        // Generate all required sizes for .icns
-        let sizes: [(String, Int)] = [
-            ("icon_16x16.png", 16),
-            ("icon_16x16@2x.png", 32),
-            ("icon_32x32.png", 32),
-            ("icon_32x32@2x.png", 64),
-            ("icon_128x128.png", 128),
-            ("icon_128x128@2x.png", 256),
-            ("icon_256x256.png", 256),
-            ("icon_256x256@2x.png", 512),
-            ("icon_512x512.png", 512)
-        ]
-
-        for (name, size) in sizes {
-            let dest = "\(iconsetDir)/\(name)"
-            let proc = Process()
-            proc.launchPath = "/usr/bin/sips"
-            proc.arguments = ["-z", "\(size)", "\(size)", srcPng, "--out", dest]
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            try? proc.run()
-            proc.waitUntilExit()
-        }
-
-        // Convert iconset to icns
-        let proc = Process()
-        proc.launchPath = "/usr/bin/iconutil"
-        proc.arguments = ["-c", "icns", iconsetDir, "-o", path]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
-        proc.waitUntilExit()
-
-        // Cleanup
-        try? fm.removeItem(atPath: tmpDir)
-    }
-
     private static func machineArch() -> String {
         var sysinfo = utsname()
         uname(&sysinfo)

@@ -8,7 +8,6 @@
 # Provides:
 #   - prompt_password "label" var  — read with confirmation, no echo
 #   - prompt_string   "label" var [default]
-#   - prompt_path     "label" var [default]
 #   - prompt_admin_credentials     — fills FP_ADMIN_USER + FP_ADMIN_PASS
 #
 # All functions honour FP_ASSUME_YES=1 (unattended) and look at corresponding
@@ -168,29 +167,6 @@ prompt_string() {
         die "${label} cannot be empty"
     fi
     eval "${var}=\"\$reply\""
-}
-
-# prompt_path — like prompt_string but expands ~ and verifies the parent dir
-prompt_path() {
-    local label="$1"
-    local var="$2"
-    local default="${3:-}"
-
-    prompt_string "$label" "$var" "$default"
-
-    # Expand a leading ~ to $HOME (manual — bash does not perform tilde
-    # expansion on values that come from `read`). We use a single-char
-    # variable to keep shellcheck happy about literal tildes in strings.
-    local val tilde='~'
-    eval "val=\${${var}}"
-    if [ "${val:0:1}" = "$tilde" ]; then
-        if [ "$val" = "$tilde" ]; then
-            val="$HOME"
-        elif [ "${val:0:2}" = "${tilde}/" ]; then
-            val="${HOME}/${val:2}"
-        fi
-    fi
-    eval "${var}=\"\$val\""
 }
 
 # ── Password prompt with confirmation ───────────────────────────────────────

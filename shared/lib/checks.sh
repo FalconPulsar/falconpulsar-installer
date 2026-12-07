@@ -11,11 +11,9 @@
 #   - check_kernel              — Linux 5.15+ recommended
 #   - check_systemd             — required for the systemd install mode
 #   - check_ram / check_disk    — minimums per REQUIREMENTS.md
-#   - check_ports               — 7433/7434/7435/7436/80 must be free
 #   - check_docker              — docker engine + compose v2 plugin
 #   - check_docker_daemon       — daemon reachable + non-root member of docker group
 #   - install_docker_linux      — wraps the official get.docker.com script
-#   - check_virtualization (wsl) — VT-x/AMD-V enabled
 #
 # Sourced by linux/install.sh and macos/install.sh. Depends on common.sh.
 # =============================================================================
@@ -35,7 +33,6 @@ fi
 FP_MIN_RAM_MB_LINUX=4096
 FP_MIN_RAM_MB_OTHER=8192
 FP_MIN_DISK_GB=10
-FP_DEFAULT_PORTS="7433 7434 7435 7436 80"
 
 # ── OS detection ─────────────────────────────────────────────────────────────
 # Reads /etc/os-release and exports FP_DISTRO_ID, FP_DISTRO_VERSION,
@@ -418,32 +415,9 @@ fp_port_held_by_our_stack() {
         | grep -qE "^(0\.0\.0\.0|127\.0\.0\.1|\[::\]|::|[0-9.]+):${port}->"
 }
 
-# check_ports [port...]  (defaults to FP_DEFAULT_PORTS)
-check_ports() {
-    local ports="${*:-$FP_DEFAULT_PORTS}"
-    local port conflicts=""
-    log_info "checking required TCP ports: ${ports}"
-    for port in $ports; do
-        if port_in_use "$port"; then
-            log_error "port ${port} is already in use:"
-            port_holder "$port" >&2 || true
-            conflicts="${conflicts}${port} "
-        fi
-    done
-    if [ -n "$conflicts" ]; then
-        log_error ""
-        log_error "Conflicting ports: ${conflicts}"
-        log_error "Either stop the offending process(es) or remap the FalconPulsar"
-        log_error "ports by re-running with --ui-port / --rest-port, e.g.:"
-        log_error "    bash $0 --ui-port 18080"
-        die "port conflict"
-    fi
-    log_success "all required ports are free: ${ports}"
-}
-
 # fp_check_ports_interactive <var_name> [var_name ...]
 #
-# Recoverable replacement for check_ports. Takes a list of FP_*_PORT
+# Recoverable port check. Takes a list of FP_*_PORT
 # variable names (NOT values). For each name it reads the current value,
 # checks for conflicts, and on conflict offers:
 #
@@ -659,32 +633,6 @@ check_docker_daemon() {
     return 0
 }
 
-# check_dockerhub_login — verifies the user is logged into Docker Hub.
-# Required during the pre-release period because the falconpulsar/* images
-# are private. Reads the standard ~/.docker/config.json. We do NOT call
-# `docker login` ourselves — credentials should never be passed on the
-# command line or sit in environment variables.
-check_dockerhub_login() {
-    log_info "checking Docker Hub authentication..."
-    local cfg="${DOCKER_CONFIG:-${HOME}/.docker}/config.json"
-    if [ ! -f "$cfg" ]; then
-        log_error "no Docker config found at ${cfg}"
-        log_error ""
-        log_error "FalconPulsar images are private during the pre-release period."
-        log_error "Log in to Docker Hub with an authorized account first:"
-        log_error "    docker login"
-        log_error "then re-run this installer."
-        die "docker hub login required"
-    fi
-    if ! grep -q '"https://index.docker.io/v1/"' "$cfg" 2>/dev/null && \
-       ! grep -q '"docker.io"' "$cfg" 2>/dev/null; then
-        log_error "Docker config exists but has no Docker Hub credentials."
-        log_error "Run: docker login    (then re-run this installer)"
-        die "docker hub login required"
-    fi
-    log_success "Docker Hub credentials present in ${cfg}"
-}
-
 # Linux-only: install Docker Engine via the official get.docker.com script.
 install_docker_linux() {
     require_cmd curl
@@ -717,27 +665,4 @@ add_user_to_docker_group() {
     fi
     sudo usermod -aG docker "$user"
     log_success "added ${user} to the docker group (re-login required for the group to take effect)"
-}
-
-# Verify a non-root user can talk to the docker daemon. Used after the
-# falconpulsar user is added to the docker group.
-check_docker_as_user() {
-    local user="$1"
-    if run_as_user "$user" docker info >/dev/null 2>&1; then
-        log_success "${user} can talk to docker daemon"
-        return 0
-    fi
-    log_warn "${user} cannot talk to docker daemon yet — group membership may need a re-login"
-    return 1
-}
-
-# ── WSL / virtualization (Windows side runs Inno Setup, but the WSL distro
-# itself runs the Linux installer, so this lives here too).
-check_wsl_virtualization() {
-    [ "$(detect_os)" = "wsl" ] || return 0
-    if ! grep -q vmx /proc/cpuinfo 2>/dev/null && ! grep -q svm /proc/cpuinfo 2>/dev/null; then
-        log_warn "hardware virtualization (VT-x/AMD-V) not detected inside WSL — Docker may not run"
-    else
-        log_success "WSL2 hardware virtualization detected"
-    fi
 }
