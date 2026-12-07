@@ -1782,6 +1782,7 @@ var machineSpecificEnvKeys = []string{
 	"FP_PG_GATEWAY_PASSWORD",
 	"FP_PG_ENGINE_PASSWORD",
 	"FP_PG_COPILOT_PASSWORD",
+	"FP_PG_VIEWER_PASSWORD",
 }
 
 // keepIfMissingEnvKeys are portable secrets the backup's .env normally carries
