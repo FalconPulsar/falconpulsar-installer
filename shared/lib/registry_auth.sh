@@ -85,18 +85,6 @@ fp_registry_image_path() {
     printf '%s/%s:%s\n' "$1" "$2" "$3"
 }
 
-# fp_registry_is_public_hostname <hostname>
-# Heuristic: returns 0 if the hostname is commonly used for public anonymous
-# pulls. Used for nicer error messages; not security-critical.
-fp_registry_is_public_hostname() {
-    case "$1" in
-        docker.io|index.docker.io|registry-1.docker.io) return 0 ;;
-        ghcr.io|quay.io|public.ecr.aws) return 0 ;;
-        # Bare namespace like "falconpulsar" implies Docker Hub
-        *) case "$1" in *.*) return 1 ;; *) return 0 ;; esac ;;
-    esac
-}
-
 # ─── Probe ───────────────────────────────────────────────────────────────────
 
 # fp_registry_probe [registry] [image] [tag]

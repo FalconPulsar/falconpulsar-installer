@@ -103,7 +103,7 @@ From `linux/install.sh` main block:
 3. `prompt_legal_acknowledgement` — Terms / Privacy / AUP / Security
    (skippable with `FP_LEGAL_ACCEPTED=1`).
 4. **Pre-flight checks** — `check_supported_os`, `check_arch`,
-   `check_kernel`, `check_ram`, `check_disk`, `check_ports`.
+   `check_kernel`, `check_ram`, `check_disk`, `fp_check_ports_interactive`.
 5. **Docker** — `check_docker_installed` + `check_compose_v2`; if
    missing, `install_docker_linux` via `curl https://get.docker.com | sh`.
    Then `check_docker_daemon`.
@@ -170,7 +170,7 @@ From `linux/install.sh` main block:
 |---|---|
 | Supported distros | `shared/lib/checks.sh` — `check_supported_os` |
 | Minimum RAM / disk | `shared/lib/checks.sh` — `check_ram`, `check_disk` |
-| Ports checked | `shared/lib/checks.sh` — `FP_DEFAULT_PORTS` constant |
+| Ports checked | `linux/install.sh`, `macos/install.sh` — the `FP_*_PORT` names passed to `fp_check_ports_interactive` |
 | Service-user creation | `linux/install.sh` — step 11 (`useradd --system`) |
 | Per-user / WSL detection | `shared/lib/common.sh` — `is_wsl` |
 | Existing-install detection | `shared/lib/existing.sh` — `fp_detect_existing_install`, `fp_prompt_existing_action` |
@@ -585,12 +585,9 @@ source-guarded so they can be sourced from anywhere:
 | `check_ram` | 4 GB (Linux) or 8 GB (macOS / WSL) |
 | `check_disk` | 10 GB free |
 | `port_in_use` / `port_holder` | Test and identify port holders (`ss` / `lsof` / `netstat` fallback) |
-| `check_ports` | Test `FP_DEFAULT_PORTS` = `7433 7434 7435 7436 8080` |
 | `check_docker_installed` / `check_compose_v2` / `check_docker_daemon` | Docker / Compose probes |
-| `check_dockerhub_login` | **Deprecated** — superseded by `fp_registry_ensure_access` in `registry_auth.sh`, which probes pull access instead of just checking for creds |
 | `install_docker_linux` | `curl https://get.docker.com \| sh` |
 | `add_user_to_docker_group` | `usermod -aG docker` |
-| `check_docker_as_user` | Test if `falconpulsar` can reach the Docker daemon |
 
 ### `prompts.sh` — interactive user input
 
@@ -598,7 +595,6 @@ source-guarded so they can be sourced from anywhere:
 |---|---|
 | `prompt_legal_acknowledgement` | Show four document links, require confirmation (auto-accept via `FP_LEGAL_ACCEPTED=1`) |
 | `prompt_string` | Read with default value (auto-use default if `FP_ASSUME_YES=1`) |
-| `prompt_path` | Like `prompt_string` but expands `~` and checks parent directory exists |
 | `prompt_password` | Read twice with no echo, minimum 10 characters |
 | `prompt_admin_credentials` | Fill `FP_ADMIN_USER` (default `admin`) and `FP_ADMIN_PASS` (generate or prompt) |
 
@@ -806,7 +802,6 @@ bold.
 | `FP_DISTRO_ID` / `_VERSION` / `_LIKE` | auto | `checks.sh` | Detected from `/etc/os-release` |
 | `FP_MIN_RAM_MB_LINUX` / `_OTHER` | `4096` / `8192` | `checks.sh` | RAM thresholds |
 | `FP_MIN_DISK_GB` | `10` | `checks.sh` | Disk threshold |
-| `FP_DEFAULT_PORTS` | `7433 7434 7435 7436 8080` | `checks.sh` | Ports tested by `check_ports` |
 
 **LLM provider credentials** (Anthropic, xAI, OpenAI, Ollama, etc.) are NOT
 set via env vars or `.env`. They are configured through the Web UI
@@ -1105,7 +1100,7 @@ bash -x linux/install.sh --mode docker
 # Re-run individual sections by sourcing the libs
 source shared/lib/common.sh
 source shared/lib/checks.sh
-check_ports
+check_disk
 
 # Stack logs after install (service-user mode)
 sudo -u falconpulsar docker compose -f /home/falconpulsar/compose.yml logs -f core
