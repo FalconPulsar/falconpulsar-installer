@@ -56,7 +56,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var pollInFlight = false
     private var pollAgain = false
 
-    private let composePath = "\(NSHomeDirectory())/falconpulsar/compose.yml"
     private let homeDir = "\(NSHomeDirectory())/falconpulsar"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -543,28 +542,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return img
     }
 
-    private func createStatusImage(color: NSColor) -> NSImage {
-        // Write the PNG to a temp file once, then load via NSImage(contentsOfFile:).
-        // File-based NSImage loading has proven the most reliable path for
-        // menu bar status items on modern macOS.
-        let tmpPath = NSTemporaryDirectory() + "falconpulsar-menubar-icon.png"
-        if !FileManager.default.fileExists(atPath: tmpPath) {
-            if let data = Data(base64Encoded: LogoData.base64) {
-                try? data.write(to: URL(fileURLWithPath: tmpPath))
-            }
-        }
-        if let img = NSImage(contentsOfFile: tmpPath) {
-            img.size = NSSize(width: 18, height: 18)
-            img.isTemplate = false
-            return img
-        }
-        // Last-resort fallback: SF Symbol as a template image
-        let fallback = NSImage(systemSymbolName: "chart.line.uptrend.xyaxis",
-                               accessibilityDescription: "FalconPulsar") ?? NSImage()
-        fallback.isTemplate = true
-        return fallback
-    }
-
     // MARK: - Health Polling
 
     private func pollHealth() {
@@ -747,8 +724,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// installer defaults, used when .env is missing or doesn't set them.
     private var restPort: String { envValue("FP_REST_PORT") ?? "7433" }
     private var uiPort: String { envValue("FP_UI_PORT") ?? "80" }
-    private var enginePort: String { envValue("FP_ENGINE_PORT") ?? "8085" }
-    private var copilotPort: String { envValue("FP_COPILOT_PORT") ?? "8090" }
 
     /// AI Engine flag. NOT an opt-out any more — the engine is a standard
     /// stack service with no compose profile, and both installers force this
@@ -847,8 +822,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Every destination is a route in the unified shell.
     ///
-    /// These used to open the surfaces on their own ports — the Engine on
-    /// \(enginePort), the Command Center on \(copilotPort) — which was right
+    /// These used to open the surfaces on their own ports, which was right
     /// when they were three separate applications. They are now embedded, and
     /// reaching one directly means arriving without the shell around it: no
     /// mode switcher, no alarm lane, no identity, and an app waiting for a
