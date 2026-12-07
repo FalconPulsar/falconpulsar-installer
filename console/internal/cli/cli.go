@@ -44,6 +44,9 @@ import (
 // not misleading.
 var Version = "0.1.4-alpha.112"
 
+// A backup's manifest names the fp that wrote it: this version, as linked.
+func init() { configbackup.Version = Version }
+
 // Root returns the top-level `fp` command (with all subcommands registered).
 // If invoked with no subcommand or explicit `tui`, the caller should launch
 // the TUI; this package exposes the subcommands but does not import tview,

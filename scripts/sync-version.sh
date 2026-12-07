@@ -54,16 +54,15 @@ SITES=(
   # (which BSD sed -E rejects with "parentheses not balanced").
   "console/internal/cli/cli.go|([a-z]+ Version = \")[^\"]+(\")|\\1${VERSION}\\2"
 
-  # Go: "falconpulsar_version": "X.Y.Z",
-  "console/internal/configbackup/backup.go|(\"falconpulsar_version\": +\")[^\"]+(\")|\\1${VERSION}\\2"
-
   # Inno Setup: #define MyAppVersion     "X.Y.Z"
   "windows/installer.iss|(#define +MyAppVersion +\")[^\"]+(\")|\\1${VERSION}\\2"
 )
 # The macOS menu-bar app (AppDelegate.swift + ConfigBackup.swift) and the
 # Windows tray app (TrayApp.cs + ConfigBackup.cs) are NOT listed: they read
 # their version at runtime from build-time stamping (CFBundleShortVersionString
-# / assembly version), so there is no hardcoded literal to rewrite.
+# / assembly version), so there is no hardcoded literal to rewrite. The Go
+# backup manifest (console/internal/configbackup) is not listed either: it
+# carries the Go Version var above, as built.
 
 drift=0
 changed=()
