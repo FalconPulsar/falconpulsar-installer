@@ -123,6 +123,13 @@ const (
 
 var Magic = []byte{0x46, 0x50, 0x43, 0x46} // "FPCF"
 
+// Version is the version of the fp that writes a backup, as its manifest
+// names it (falconpulsar_version). The cli package sets it to the version
+// `fp --version` prints, which a release build links in from the tag. It is
+// not a literal here: a release build cannot reach one, and every released
+// fp then wrote the same stale version into its backups.
+var Version = "dev"
+
 // ImportSummary reports the per-section outcome of an Import operation.
 //
 // `Created` counts items that were applied successfully (HTTP 2xx).
@@ -482,7 +489,7 @@ func Export(ctx context.Context, output string, cli *api.Client, user, pass stri
 	// contains rather than what the export intended to collect.
 	manifest := map[string]any{
 		"format_version":       FormatVersion,
-		"falconpulsar_version": "0.1.4-alpha.112",
+		"falconpulsar_version": Version,
 		"exported_at":          time.Now().UTC().Format(time.RFC3339),
 		"source_host":          hostname(),
 		"source_platform":      runtime.GOOS,

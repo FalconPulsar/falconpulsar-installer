@@ -522,6 +522,15 @@ enum ConfigBackup {
     /// the command wrote to standard error.
     private static func dockerIO(_ args: [String], stdinPath: String? = nil,
                                  stdoutPath: String? = nil) -> (status: Int32, output: String) {
+        return dockerRunner(args, stdinPath, stdoutPath)
+    }
+
+    /// How `docker <args>` is run. Replaced in tests, which have no Docker.
+    static var dockerRunner: (_ args: [String], _ stdinPath: String?, _ stdoutPath: String?)
+        -> (status: Int32, output: String) = ConfigBackup.runDocker
+
+    private static func runDocker(_ args: [String], _ stdinPath: String?,
+                                  _ stdoutPath: String?) -> (status: Int32, output: String) {
         // Same resolution order as AppDelegate.dockerPath() and the Go side; a
         // menu-bar app inherits launchd's PATH, which has none of these on it.
         var launchPath = "/usr/bin/env"
@@ -606,6 +615,18 @@ enum ConfigBackup {
     /// dropped), for the caller to tell the operator.
     static var lastImportSetAside: [String] = []
 
+    /// What the last import could not do with the records in the database,
+    /// in words for the person. Each one is also counted in
+    /// lastImportErrorCount.
+    static var lastImportDatabaseProblems: [String] = []
+
+    /// The words of an error without the "API error:" label BackupError puts
+    /// in front, for a message that is shown inside another sentence.
+    private static func plainMessage(_ error: Error) -> String {
+        if case BackupError.apiError(let m) = error { return m }
+        return error.localizedDescription
+    }
+
     /// One statement (or several, as one transaction) as the database's
     /// administrator, on the socket inside the container.
     private static func psql(_ statement: String) -> (ok: Bool, out: String) {
@@ -680,8 +701,18 @@ enum ConfigBackup {
     /// in one transaction. If the load fails the new schemas are dropped and
     /// the ones set aside get their names back. Returns what was set aside.
     static func restoreServiceSchemas(from dumpPath: String, schemas: [String]) throws -> [String] {
+        if schemas.isEmpty { return [] }
+        for s in schemas where !serviceSchemas.contains(where: { $0.schema == s }) {
+            throw BackupError.apiError("the backup names a schema this app does not restore: \"\(s)\"")
+        }
+        guard containerRunning(postgresContainer) else {
+            throw BackupError.apiError("\(postgresContainer) is not running: the records in the backup cannot be restored")
+        }
         var asides: [String: String] = [:]
-        func undo() {
+        // Puts every schema back as it was. Returns what went wrong with the
+        // first one that could not be put back, nil when all of them were.
+        func undo() -> String? {
+            var firstError: String?
             for s in schemas {
                 var stmt = "DROP SCHEMA IF EXISTS \(s) CASCADE"
                 if let a = asides[s] {
@@ -689,27 +720,137 @@ enum ConfigBackup {
                 } else {
                     stmt += "; CREATE SCHEMA \(s) AUTHORIZATION \(s)"
                 }
-                _ = psql(stmt)
+                let back = psql(stmt)
+                if !back.ok && firstError == nil {
+                    firstError = back.out.isEmpty ? "the database refused" : back.out
+                }
             }
+            return firstError
         }
         for s in schemas {
             do {
                 if let a = try setServiceSchemaAside(s) { asides[s] = a }
             } catch {
-                undo()
+                if let undoError = undo() {
+                    throw BackupError.apiError("\(plainMessage(error)); and what was set aside could not be put back (\(undoError))")
+                }
                 throw error
             }
         }
+        // --no-privileges: the dump carries the grants of the read-only viewer
+        // login, and a database without that login would refuse them and, with
+        // --exit-on-error, the whole restore. The database gives the viewer its
+        // grants again as each table is created.
         let run = dockerIO(["exec", "-i", postgresContainer, "pg_restore", "--exit-on-error",
-                            "--single-transaction", "--dbname=\(postgresDB)"]
+                            "--single-transaction", "--no-privileges", "--dbname=\(postgresDB)"]
                            + schemas.map { "--schema=\($0)" }, stdinPath: dumpPath)
         guard run.status == 0 else {
-            undo()
-            throw BackupError.apiError("loading the records failed; the previous ones are back in place: "
-                + run.output.trimmingCharacters(in: .whitespacesAndNewlines))
+            let loadError = run.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Only say the previous records are back when they are.
+            if let undoError = undo() {
+                throw BackupError.apiError("loading the records failed (\(loadError)), and the previous ones could not be put back (\(undoError)): they are still in the database under a _pre_restore_ name")
+            }
+            throw BackupError.apiError("loading the records failed; the previous ones are back in place: \(loadError)")
         }
         return schemas.compactMap { s in
-            asides[s].map { "schema \($0) in database \(postgresDB) (in \(postgresContainer))" }
+            asides[s].map { aside in
+                "schema \(aside) in database \(postgresDB) (drop it with: docker exec \(postgresContainer) psql -d \(postgresDB) -c 'DROP SCHEMA \(aside) CASCADE')"
+            }
+        }
+    }
+
+    /// Stops the running containers among `containers` and returns the ones
+    /// it stopped, for startServices, with what went wrong if one would not
+    /// stop. A service that reads its record while the schema under it is
+    /// replaced would go on with what it holds in memory, and one that
+    /// writes would put rows into the new record before its own start has
+    /// looked at it.
+    static func stopServices(_ containers: [String]) -> (stopped: [String], error: String?) {
+        var stopped: [String] = []
+        for c in containers where !stopped.contains(c) && containerRunning(c) {
+            let run = docker(["stop", "-t", "30", c])
+            guard run.status == 0 else {
+                return (stopped, "docker stop \(c): " + run.output.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            stopped.append(c)
+        }
+        return (stopped, nil)
+    }
+
+    /// Starts the containers stopServices stopped. Returns what went wrong
+    /// with the first one that would not start, nil when all of them did.
+    static func startServices(_ containers: [String]) -> String? {
+        var firstError: String?
+        for c in containers {
+            let run = docker(["start", c])
+            if run.status != 0 && firstError == nil {
+                firstError = "docker start \(c): " + run.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return firstError
+    }
+
+    /// Does what an archive asks of the database (see databaseWork): loads
+    /// the schemas its dump holds, and sets aside the schema of each service
+    /// whose record it carries as a SQLite file. The services that own them
+    /// are stopped for it and started again afterwards, also after a failure
+    /// half way. Nothing is loaded under a service that would not stop.
+    /// Every failure is kept in lastImportDatabaseProblems and counted.
+    static func applyDatabaseWork(restore: [String], legacy: [String], workDir: String) {
+        if restore.isEmpty && legacy.isEmpty { return }
+        func fail(_ message: String) {
+            NSLog("FalconPulsar: the records in the database were not fully restored: \(message)")
+            lastImportDatabaseProblems.append(message)
+            lastImportErrorCount += 1
+        }
+        guard containerRunning(postgresContainer) else {
+            // Only reachable with legacy stores alone (a dump is refused
+            // before anything is changed). A stack with no database reads the
+            // SQLite files as it always did; one whose database is merely
+            // stopped will not.
+            fail("the database is not running, so the records it holds for \(legacy.joined(separator: ", ")) were left in place; if this stack keeps those records in the database, the restored SQLite files will NOT be read")
+            return
+        }
+        let wanted = restore + legacy
+        let stop = stopServices(serviceSchemas.filter { wanted.contains($0.schema) }.map { $0.container })
+        if let stopError = stop.error {
+            fail("stopping the services: \(stopError)")
+        } else {
+            if !restore.isEmpty {
+                do {
+                    lastImportSetAside += try restoreServiceSchemas(
+                        from: "\(workDir)/\(schemasEntry)", schemas: restore)
+                } catch {
+                    fail(plainMessage(error))
+                }
+            }
+            for schema in legacy {
+                do {
+                    if let aside = try setServiceSchemaAside(schema) {
+                        lastImportSetAside.append("schema \(aside) in database \(postgresDB)")
+                    }
+                } catch {
+                    fail(plainMessage(error))
+                }
+            }
+        }
+        if let startError = startServices(stop.stopped) {
+            fail("starting the services again: \(startError)")
+        }
+    }
+
+    /// Removes the -wal and -shm files beside a store that was just put
+    /// back. They belong to the database that was there before: left in
+    /// place they are replayed over the restored one, or it is refused as
+    /// corrupt. One that cannot be removed is an error, not a detail.
+    static func removeStaleSidecars(beside dst: String) throws {
+        let fm = FileManager.default
+        for sidecar in ["\(dst)-wal", "\(dst)-shm"] where fm.fileExists(atPath: sidecar) {
+            do {
+                try fm.removeItem(atPath: sidecar)
+            } catch {
+                throw BackupError.fileError("Could not remove the stale \((sidecar as NSString).lastPathComponent) (\(error.localizedDescription)). The restored \((dst as NSString).lastPathComponent) would be unreadable.")
+            }
         }
     }
 
@@ -935,6 +1076,7 @@ enum ConfigBackup {
         // What this archive asks of the database, decided before anything is
         // changed: a dump to load must have a database to load it into.
         lastImportSetAside = []
+        lastImportDatabaseProblems = []
         let dbWork = try Self.databaseWork(in: workDir)
         if !dbWork.restore.isEmpty && !Self.containerRunning(Self.postgresContainer) {
             throw BackupError.apiError("This backup holds records the AI Engine or Command Center keep in the database, but the database is not running. Start the stack and import again. Nothing was changed.")
@@ -993,9 +1135,7 @@ enum ConfigBackup {
                                         withIntermediateDirectories: true)
                 try? fm.removeItem(atPath: dst)
                 try fm.copyItem(atPath: src, toPath: dst)
-                for sidecar in ["\(dst)-wal", "\(dst)-shm"] {
-                    try? fm.removeItem(atPath: sidecar)
-                }
+                try Self.removeStaleSidecars(beside: dst)
             }
             // The records in the database. The services that own them are
             // stopped for it (one that kept running would go on with what it
@@ -1003,33 +1143,7 @@ enum ConfigBackup {
             // again afterwards. An archive from before the move carries a
             // SQLite file and no dump: the schema is then set aside, empty,
             // so the service copies the restored file in on its next start.
-            if !dbWork.restore.isEmpty || !dbWork.legacy.isEmpty {
-                if !Self.containerRunning(Self.postgresContainer) {
-                    // Only reachable with legacy stores alone.
-                    NSLog("FalconPulsar: the database is not running; the records it holds for \(dbWork.legacy.joined(separator: ", ")) were left in place and the restored SQLite files will NOT be read")
-                    Self.lastImportErrorCount += 1
-                } else {
-                    let wanted = dbWork.restore + dbWork.legacy
-                    let containers = Self.serviceSchemas.filter { wanted.contains($0.schema) }
-                        .map { $0.container }.filter { Self.containerRunning($0) }
-                    for c in containers { _ = Self.docker(["stop", "-t", "30", c]) }
-                    do {
-                        if !dbWork.restore.isEmpty {
-                            Self.lastImportSetAside += try Self.restoreServiceSchemas(
-                                from: "\(workDir)/\(Self.schemasEntry)", schemas: dbWork.restore)
-                        }
-                        for schema in dbWork.legacy {
-                            if let aside = try Self.setServiceSchemaAside(schema) {
-                                Self.lastImportSetAside.append("schema \(aside) in database \(Self.postgresDB) (in \(Self.postgresContainer))")
-                            }
-                        }
-                    } catch {
-                        NSLog("FalconPulsar: database restore FAILED — AI Engine / Command Center records NOT fully restored: \(error.localizedDescription)")
-                        Self.lastImportErrorCount += 1
-                    }
-                    for c in containers { _ = Self.docker(["start", c]) }
-                }
-            }
+            Self.applyDatabaseWork(restore: dbWork.restore, legacy: dbWork.legacy, workDir: workDir)
             sanitizeRestoredEnv(preserved: preservedEnv)
         }
 

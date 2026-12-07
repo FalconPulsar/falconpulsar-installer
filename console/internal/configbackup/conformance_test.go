@@ -130,6 +130,20 @@ func TestAllImplementationsPreserveTheSameEnvKeys(t *testing.T) {
 	}
 }
 
+// A target .env may leave a path unwritten and rely on its default. Every
+// implementation must then keep the target's default, or a restore adopts the
+// backup's line for that key: the stores land in the backup's directory and
+// the stack is repointed at it. Shallow by necessity: it checks that each
+// one works out the default of the key no implementation reads for any other
+// reason, the gateway's configuration file under the install directory.
+func TestAllImplementationsKeepTheTargetsUnwrittenPaths(t *testing.T) {
+	for name, src := range implementations(t) {
+		if !strings.Contains(src, `/gateway.yaml"`) {
+			t.Errorf("%s does not work out the target's own FP_GATEWAY_CONFIG — on import, a path the target's .env leaves unwritten would take the backup's value", name)
+		}
+	}
+}
+
 // Portable secrets an older backup may lack must be kept from the target by
 // all three, or a restore on one platform leaves the outside assistant
 // service and ai-gateway without their shared token.
@@ -250,6 +264,10 @@ func TestAllImplementationsHandleTheDatabaseSchemas(t *testing.T) {
 		"--exclude-table-data=engine.catalog_*",
 		"--exit-on-error",
 		"--single-transaction",
+		// The dump carries the grants of the read-only viewer login. A
+		// database without that login refuses them, and with --exit-on-error
+		// the whole restore; the database makes the grants itself.
+		"--no-privileges",
 		"db_fp-agentics.db",
 		"command-center.db",
 		"falconpulsar-ai-engine",

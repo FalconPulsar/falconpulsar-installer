@@ -136,10 +136,10 @@ build automatically.
 
 1. Bump the version. The single source of truth is the `VERSION` file at
    the repo root; every remaining hardcoded site (the Go `Version` var in
-   `console/internal/cli/cli.go`, the Go backup-manifest
-   `falconpulsar_version` key in `console/internal/configbackup/backup.go`,
-   and the `installer.iss` `#define MyAppVersion`) is rewritten by
-   `scripts/sync-version.sh`. The macOS menu-bar app and the Windows tray
+   `console/internal/cli/cli.go` and the `installer.iss`
+   `#define MyAppVersion`) is rewritten by `scripts/sync-version.sh`. The Go
+   backup manifest's `falconpulsar_version` carries that same `Version` var
+   as built, so it needs no rewrite. The macOS menu-bar app and the Windows tray
    app (menu headers and backup manifests) take their version from
    build-time stamping (`CFBundleShortVersionString` / assembly version),
    so they need no rewrite. To bump:

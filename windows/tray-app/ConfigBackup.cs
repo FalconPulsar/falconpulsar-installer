@@ -750,8 +750,13 @@ namespace FalconPulsar.Tray
                 var (madeCode, madeOutput) = await RunInDistroAsync($"umask 077; : > {ShellQuote(tmp)}");
                 if (madeCode != 0) throw new BackupException(OneLine(madeOutput));
                 File.Copy(hostDump, HostPathForLinuxPath(tmp), overwrite: true);
+                // --no-privileges: the dump carries the grants of the read-only
+                // viewer login, and a database without that login would refuse
+                // them and, with --exit-on-error, the whole restore. The
+                // database gives the viewer its grants again as each table is
+                // created.
                 var (exitCode, output) = await RunInDistroAsync(
-                    $"docker exec -i {PostgresContainer} pg_restore --exit-on-error --single-transaction --dbname={PostgresDb}"
+                    $"docker exec -i {PostgresContainer} pg_restore --exit-on-error --single-transaction --no-privileges --dbname={PostgresDb}"
                     + SchemaFlags(schemas) + $" < {ShellQuote(tmp)}");
                 if (exitCode != 0) loadError = OneLine(output);
             }
@@ -1108,6 +1113,52 @@ namespace FalconPulsar.Tray
             return result;
         }
 
+        // The inverse of HostPathForLinuxPath: the path inside the distro of a
+        // \\wsl.localhost\<distro>\... path. "" when the path is not inside
+        // the distro (the legacy Windows-side mirror), where there is no
+        // Linux path to speak of.
+        private static string LinuxPathForHostPath(string hostPath)
+        {
+            if (string.IsNullOrEmpty(hostPath) || !IsValidDistroName(WslDistro)) return "";
+            var prefix = $@"\\wsl.localhost\{WslDistro}\";
+            if (!hostPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return "";
+            return "/" + hostPath.Substring(prefix.Length).Replace('\\', '/').TrimEnd('/');
+        }
+
+        /// <summary>What an import keeps from the target host's .env: the
+        /// machine-specific keys and the keep-if-missing secrets as written
+        /// there, and, for the paths the target has not written, the defaults
+        /// they resolve to on this host (the same defaults compose.yml and
+        /// ResolveStackDataDirs use). <paramref name="linuxHome"/> is the
+        /// install directory as the distro sees it; with none, only what the
+        /// .env writes is kept. Mirrors the console's Import and the macOS
+        /// app's importBackup.</summary>
+        internal static Dictionary<string, string> PreservedEnvForImport(string envPath, string linuxHome)
+        {
+            var preservedKeys = new List<string>(MachineSpecificEnvKeys);
+            preservedKeys.AddRange(KeepIfMissingEnvKeys);
+            var preserved = ReadEnvValues(envPath, preservedKeys.ToArray());
+            if (string.IsNullOrEmpty(linuxHome) || linuxHome[0] != '/') return preserved;
+
+            string Written(string key) =>
+                preserved.TryGetValue(key, out var v) ? v.Trim().Trim('"', '\'') : "";
+            var coreDir = Written("FP_DATA_DIR");
+            if (coreDir.Length == 0) coreDir = linuxHome + "/data";
+            var parent = LinuxParentDir(coreDir);
+            var defaults = new (string key, string value)[]
+            {
+                ("FP_HOME", linuxHome),
+                ("FP_DATA_DIR", coreDir),
+                ("FP_GATEWAY_DATA_DIR", parent + "/ai-gateway-data"),
+                ("FP_ENGINE_DATA_DIR", parent + "/ai-engine-data"),
+                ("FP_COPILOT_DATA_DIR", parent + "/copilot-data"),
+                ("FP_GATEWAY_CONFIG", linuxHome + "/gateway.yaml"),
+            };
+            foreach (var (key, value) in defaults)
+                if (Written(key).Length == 0) preserved[key] = value;
+            return preserved;
+        }
+
         /// <summary>Number of model items the last ImportAsync could not restore
         /// (a datasource/mapping/etc. the server rejected). Reset at the start of
         /// each import; read by the tray to warn instead of a silent "success".</summary>
@@ -1158,10 +1209,15 @@ namespace FalconPulsar.Tray
                     // core sees no database and crash-loops on first-run init.
                     // Capture the current values BEFORE the backup's .env
                     // overwrites them, then re-apply them below.
+                    //
+                    // The paths this host has NOT written are kept too, as the
+                    // defaults they resolve to here: a target .env that omits
+                    // FP_GATEWAY_DATA_DIR must not adopt the backup's line for
+                    // it, or the stores below are restored into the backup's
+                    // directory and the stack is repointed at it.
                     var envPath = Path.Combine(FalconPulsarHomeDir, ".env");
-                    var preservedKeys = new List<string>(MachineSpecificEnvKeys);
-                    preservedKeys.AddRange(KeepIfMissingEnvKeys);
-                    var preservedEnv = ReadEnvValues(envPath, preservedKeys.ToArray());
+                    var preservedEnv = PreservedEnvForImport(
+                        envPath, LinuxPathForHostPath(FalconPulsarHomeDir));
 
                     foreach (var name in new[] { "compose.yml", ".env", "gateway.yaml", "engine-seccomp.json" })
                     {
