@@ -1569,10 +1569,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             try ConfigBackup.importBackup(from: url.path, creds: authed)
 
             let ok = NSAlert()
-            let failed = ConfigBackup.lastImportErrorCount
-            if failed > 0 {
-                ok.messageText = "Import completed with \(failed) problem(s)"
-                ok.informativeText = "Some items were rejected by the server (for example a datasource or mapping), so those series may have no source. Your time-series data is intact — check the Core logs (docker logs falconpulsar-core), then Restart Stack."
+            // What could not be done with the records in the database is said
+            // in its own words; the rest of the count is items the server
+            // rejected.
+            let dbProblems = ConfigBackup.lastImportDatabaseProblems
+            let failed = ConfigBackup.lastImportErrorCount - dbProblems.count
+            if failed > 0 || !dbProblems.isEmpty {
+                ok.messageText = "Import completed with \(failed + dbProblems.count) problem(s)"
+                var text = ""
+                if !dbProblems.isEmpty {
+                    text += "The records the AI Engine and Command Center keep in the database were not fully restored:\n• "
+                        + dbProblems.joined(separator: "\n• ") + "\n\n"
+                }
+                if failed > 0 {
+                    text += "Some items were rejected by the server (for example a datasource or mapping), so those series may have no source. Your time-series data is intact — check the Core logs (docker logs falconpulsar-core), then Restart Stack."
+                } else {
+                    text += "Your time-series data is intact. Restart the stack (Restart Stack) when done."
+                }
+                ok.informativeText = text
                 ok.alertStyle = .warning
             } else {
                 ok.messageText = "Import complete"
