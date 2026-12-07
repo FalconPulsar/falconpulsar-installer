@@ -11,8 +11,8 @@
 #   windows/tray-app/Icons.g.cs                      (C# / GDI+)
 #   macos/menu-bar-app/FalconPulsar/Icons.g.swift    (Swift / AppKit)
 #
-# Same contract as sync-version.sh: run it after editing the source, and CI
-# runs `--check` so a forgotten regeneration can never reach main.
+# Run it after editing the source. CI runs `--check` so a forgotten
+# regeneration can never reach main.
 #
 # The generated files carry only DATA -- the path strings and their draw
 # modes. The renderers that consume them are hand-written and live beside

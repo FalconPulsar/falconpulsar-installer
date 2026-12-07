@@ -225,8 +225,8 @@ func copilotInStack() bool {
 //
 // fpVersion is the compiled-in version of the running fp binary
 // (cli.Version). It's plumbed in as a parameter because the cli package
-// imports this one — importing it back for the constant would be a cycle,
-// and duplicating the value here would drift from scripts/sync-version.sh.
+// imports this one — importing it back for the value would be a cycle,
+// and a copy here would not be the one a release build stamps.
 //
 // On registry probe failure for a single component we don't abort the
 // whole check — we record the error per-component and continue. The

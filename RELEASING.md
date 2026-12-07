@@ -134,28 +134,15 @@ build automatically.
 
 ## 3. Cutting a release
 
-1. Bump the version. The single source of truth is the `VERSION` file at
-   the repo root; every remaining hardcoded site (the Go `Version` var in
-   `console/internal/cli/cli.go` and the `installer.iss`
-   `#define MyAppVersion`) is rewritten by `scripts/sync-version.sh`. The Go
-   backup manifest's `falconpulsar_version` carries that same `Version` var
-   as built, so it needs no rewrite. The macOS menu-bar app and the Windows tray
-   app (menu headers and backup manifests) take their version from
-   build-time stamping (`CFBundleShortVersionString` / assembly version),
-   so they need no rewrite. To bump:
+1. There is no version to bump. The tag is the only source of a
+   release's version: the release workflow stamps it into the `fp` binary
+   (`cli.Version`, which the backup manifest also carries), the Windows
+   installer (`MyAppVersion`), the Windows tray app (assembly version) and
+   the macOS apps (`CFBundleShortVersionString`). The defaults in the source
+   (`0.0.0-dev`) are what an unstamped local build reports and never ship.
 
-       echo 0.2.0 > VERSION
-       scripts/sync-version.sh
-       git add VERSION console windows
-       git commit -m "Release v0.2.0"
-
-   `scripts/sync-version.sh --check` is also wired up for CI — it exits
-   non-zero if any site has drifted from `VERSION`, so a stale hardcoded
-   string can never sneak into a release.
-
-   Other version references that are *not* code (README badges, install
-   URLs in docs) still need a manual sweep — those tend to be marketing
-   copy that doesn't follow the same template.
+   Version references that are *not* code (README badges, install URLs in
+   docs) still need a manual sweep.
 
 2. Verify the build works locally with an ad-hoc signature:
 

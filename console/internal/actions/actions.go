@@ -963,7 +963,7 @@ const defaultGatewayYAML = `# FalconPulsar AI Gateway — Standard Configuration
 # This is the in-tree default configuration shipped with the gateway.
 # Server-level settings only. Environment variables override these
 # settings. Providers, API keys, models, and tuning are managed via
-# the UI (stored in SQLite).
+# the UI (stored in the bundled PostgreSQL).
 #
 # *** NEVER PUT REAL CREDENTIALS IN THIS FILE. ***
 # Credentials are read exclusively from environment variables at
@@ -1002,7 +1002,6 @@ context:
 knowledge:
   path: "./knowledge"
   embedding_model: "snowflake/snowflake-arctic-embed-l"
-  vector_store: "chroma"
   data_path: "./data/chromadb"
 
 # Conversation memory

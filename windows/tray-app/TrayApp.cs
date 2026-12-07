@@ -2265,7 +2265,7 @@ namespace FalconPulsar.Tray
             //
             // "QuickDock", matching macOS: this window belongs to the tray
             // app, not to the installer. The number is still the distribution
-            // version — the tray ships from the same VERSION file.
+            // version — the tray is stamped from the same release tag.
             //
             // The pill MEASURES its text rather than assuming a width. At a
             // fixed 150px the longer label would sit wider than its own

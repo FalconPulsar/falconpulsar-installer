@@ -1688,8 +1688,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // "QuickDock", not "Installer". This window belongs to the menu-bar
         // app; the installer is a DIFFERENT app that also exists ("FalconPulsar
         // Installer.app"), so the old label named the wrong one. The number is
-        // still the distribution version — QuickDock ships from the same
-        // VERSION file, so it is equally this app's version.
+        // still the distribution version — QuickDock is stamped from the
+        // same release tag, so it is equally this app's version.
         let verFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
         let verString = "QuickDock  v\(appVersion)"
         let verTextW = (verString as NSString).size(withAttributes: [.font: verFont]).width

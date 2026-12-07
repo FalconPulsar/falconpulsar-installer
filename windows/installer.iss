@@ -45,11 +45,12 @@
 ; place {#MyAppVersion} appears in this file.
 ;
 ; CI passes:    ISCC.exe /DMyAppVersion="0.1.4-alpha.3" windows\installer.iss
-; Local builds: ISCC.exe with no override -> uses the literal default
-;               below, which scripts/sync-version.sh keeps in sync with
-;               the repo-root VERSION file (CI lint enforces no drift).
+; Local builds: ISCC.exe with no override -> uses the default below. It
+;               names no release on purpose: the tag is the only source
+;               of a release's version, so there is nothing to keep in
+;               step and nothing that can go stale.
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.4-alpha.112"
+  #define MyAppVersion "0.0.0-dev"
 #endif
 #define MyAppPublisher   "FalconPulsar Contributors"
 #define MyAppURL         "https://github.com/FalconPulsar/falconpulsar-installer"
