@@ -497,6 +497,4 @@ EOF
     expect_eq "4.13 the gateway database carries no migration" "$(db_has_migration "$GW_DB")" 0
 }
 
-cleanup_all() { wipe_stack; }
-
 "$@"
