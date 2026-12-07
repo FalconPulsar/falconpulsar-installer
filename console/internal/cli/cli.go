@@ -1165,14 +1165,6 @@ func cmdUpdateMode() *cobra.Command {
 	}
 }
 
-// truncate returns s capped at n characters, with an ellipsis when shortened.
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n-1] + "…"
-}
-
 // shortDigest renders "sha256:abcd1234…" for human-readable output.
 func shortDigest(d string) string {
 	if d == "" {
@@ -1530,8 +1522,6 @@ const (
 	colorGreen  = "\033[32m"
 	colorRed    = "\033[31m"
 	colorYellow = "\033[33m"
-	colorBlue   = "\033[34m"
-	colorCyan   = "\033[36m"
 )
 
 func colorText(s, color string) string {
