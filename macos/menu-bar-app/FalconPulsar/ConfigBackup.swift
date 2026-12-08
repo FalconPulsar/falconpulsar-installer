@@ -235,14 +235,62 @@ enum ConfigBackup {
     /// Used by import to detect a rejected item without the throw/try? dance —
     /// previously every failure was swallowed by `_ = try? syncRequest(req)`.
     private static func requestStatus(_ req: URLRequest) -> Int {
+        return requestResult(req).status
+    }
+
+    /// The same, with the answer's body: Core says an account is already
+    /// there with 400 and a sentence, not with 409.
+    private static func requestResult(_ req: URLRequest) -> (status: Int, body: String) {
         var status = 0
+        var body = ""
         let sem = DispatchSemaphore(value: 0)
-        URLSession.shared.dataTask(with: req) { _, response, _ in
+        URLSession.shared.dataTask(with: req) { data, response, _ in
             if let http = response as? HTTPURLResponse { status = http.statusCode }
+            if let data = data { body = String(data: data, encoding: .utf8) ?? "" }
             sem.signal()
         }.resume()
         _ = sem.wait(timeout: .now() + 15)
-        return status
+        return (status, body)
+    }
+
+    /// Accounts the last import had to create again without their passwords
+    /// (the backup held none, or Core refused the part that holds them).
+    /// Nobody can sign in to one until an administrator gives it a new
+    /// password. Reset at the start of each import.
+    static var lastImportUsersNeedingPassword: [String] = []
+
+    /// A user from users.json, made ready for POST /api/v1/users. That route
+    /// is only used when the backup's complete bundle (the part with the
+    /// password hashes) is missing or was refused. The list never carries a
+    /// password and Core refuses an account without one, so every user used
+    /// to fail here.
+    ///
+    /// The account gets a random password that is shown and stored nowhere,
+    /// and is marked to change it: the name, e-mail address and full name
+    /// come back, and nobody can sign in until an administrator sets a new
+    /// password. A known or shared default would be an open door instead.
+    static func userForCreate(_ item: [String: Any]) -> [String: Any] {
+        var out = item
+        var bytes = [UInt8](repeating: 0, count: 24)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            // No password: Core refuses the account, which is the safe outcome.
+            out.removeValue(forKey: "password")
+            return out
+        }
+        out["password"] = Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+        out["must_change_password"] = true
+        return out
+    }
+
+    /// What one user's create came to: made, already there, or refused.
+    enum UserCreateOutcome { case created, alreadyThere, refused }
+
+    static func userCreateOutcome(status: Int, body: String) -> UserCreateOutcome {
+        if (200..<300).contains(status) { return .created }
+        if status == 409 || body.contains("Username already exists") { return .alreadyThere }
+        return .refused
     }
 
     /// True when the status is a failure worth surfacing (not 2xx, not a 409
@@ -1077,6 +1125,7 @@ enum ConfigBackup {
         // changed: a dump to load must have a database to load it into.
         lastImportSetAside = []
         lastImportDatabaseProblems = []
+        lastImportUsersNeedingPassword = []
         let dbWork = try Self.databaseWork(in: workDir)
         if !dbWork.restore.isEmpty && !Self.containerRunning(Self.postgresContainer) {
             throw BackupError.apiError("This backup holds records the AI Engine or Command Center keep in the database, but the database is not running. Start the stack and import again. Nothing was changed.")
@@ -1239,12 +1288,29 @@ enum ConfigBackup {
                     // restoreDatasourceSecrets put the real values back.
                     item = Self.stripMaskedSecrets(item)
                 }
+                if sec.key == "users" {
+                    item = Self.userForCreate(item)
+                }
                 let url = URL(string: "\(baseURL)\(sec.path)")!
                 var req = URLRequest(url: url)
                 req.httpMethod = "POST"
                 req.addValue("Bearer \(activeCreds.token)", forHTTPHeaderField: "Authorization")
                 req.addValue("application/json", forHTTPHeaderField: "Content-Type")
                 req.httpBody = try? JSONSerialization.data(withJSONObject: item)
+                if sec.key == "users" {
+                    let answer = Self.requestResult(req)
+                    switch Self.userCreateOutcome(status: answer.status, body: answer.body) {
+                    case .created:
+                        if let name = item["username"] as? String, !name.isEmpty {
+                            Self.lastImportUsersNeedingPassword.append(name)
+                        }
+                    case .alreadyThere:
+                        break
+                    case .refused:
+                        Self.lastImportErrorCount += 1
+                    }
+                    continue
+                }
                 // Count (don't swallow) a server rejection so the caller can warn
                 // — a rejected datasource/mapping means dead series after restore.
                 if Self.isImportFailure(Self.requestStatus(req)) { Self.lastImportErrorCount += 1 }

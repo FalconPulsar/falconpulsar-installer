@@ -1592,6 +1592,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 ok.messageText = "Import complete"
                 ok.informativeText = "Restart the stack (Restart Stack) for all changes to take effect."
             }
+            // Accounts made again without their passwords: nobody can use
+            // one until an administrator sets a new password.
+            let needPassword = ConfigBackup.lastImportUsersNeedingPassword
+            if !needPassword.isEmpty {
+                ok.informativeText += "\n\nThese accounts came back without their passwords, and nobody can sign in to them yet. An administrator must give each one a new password and its roles:\n"
+                    + needPassword.joined(separator: "\n")
+            }
             // What the import renamed out of the way in the database. It is
             // never dropped here: the operator removes it when satisfied.
             let aside = ConfigBackup.lastImportSetAside
