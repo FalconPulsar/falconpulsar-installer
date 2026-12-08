@@ -79,6 +79,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -147,6 +148,11 @@ type ImportSummary struct {
 	// SetAside names what the import renamed out of the way in the database
 	// (never dropped), for the operator to remove when satisfied.
 	SetAside []string `json:"set_aside,omitempty"`
+	// UsersNeedPassword names the accounts the import had to create again
+	// without their passwords (the backup held none, or Core refused the part
+	// that holds them). Nobody can sign in to one until an administrator
+	// gives it a new password.
+	UsersNeedPassword []string `json:"users_need_password,omitempty"`
 }
 
 // Seams for tests: the database is reached through docker.
@@ -256,6 +262,13 @@ func (s ImportSummary) HumanReadable() string {
 			}
 		} else {
 			fmt.Fprintf(&b, "  • %-13s  restored (AI Engine / Command Center records)\n", "database")
+		}
+	}
+	if len(s.UsersNeedPassword) > 0 {
+		b.WriteString("  These accounts came back without their passwords, and nobody can sign in to\n" +
+			"  them yet. An administrator must give each one a new password and its roles:\n")
+		for _, u := range s.UsersNeedPassword {
+			fmt.Fprintf(&b, "    - %s\n", u)
 		}
 	}
 	if len(s.SetAside) > 0 {
@@ -838,15 +851,28 @@ func Import(ctx context.Context, input string, cli *api.Client, user, pass strin
 				// the admin bundle.
 				cleanItem = stripMaskedSecrets(cleanItem)
 			}
-			_, err := cli.PostJSON(ctx, ep.path, cleanItem)
+			if ep.section == "users" {
+				cleanItem = userForCreate(cleanItem)
+			}
+			body, err := cli.PostJSON(ctx, ep.path, cleanItem)
 			if err == nil {
 				st.Created++
 				summary.TotalCreated++
+				if ep.section == "users" {
+					if obj, _ := cleanItem.(map[string]any); obj != nil {
+						if name, _ := obj["username"].(string); name != "" {
+							summary.UsersNeedPassword = append(summary.UsersNeedPassword, name)
+						}
+					}
+				}
 				continue
 			}
 			msg := err.Error()
-			// PostJSON returns "POST /path: HTTP 409" for conflicts.
-			if strings.Contains(msg, "HTTP 409") {
+			// PostJSON returns "POST /path: HTTP 409" for conflicts. Core
+			// answers an account that is already there (the administrator
+			// running this import, at least) with 400 and this sentence.
+			if strings.Contains(msg, "HTTP 409") ||
+				(ep.section == "users" && strings.Contains(string(body), "Username already exists")) {
 				st.Skipped++
 				summary.TotalSkipped++
 				continue
@@ -1646,6 +1672,35 @@ func stripServerIDs(item any) any {
 			out[k] = v
 		}
 	}
+	return out
+}
+
+// userForCreate prepares a user from users.json for POST /api/v1/users, which
+// is only used when the backup's complete bundle (the part with the password
+// hashes) is missing or was refused. The list never carries a password, and
+// Core refuses an account without one, so until now every user failed here.
+//
+// The account gets a random password that is shown and stored nowhere, and is
+// marked to change it. That keeps the name, e-mail address and full name, and
+// leaves an account nobody can sign in to until an administrator sets a new
+// password. A known or shared default would be an open door instead.
+func userForCreate(item any) any {
+	obj, ok := item.(map[string]any)
+	if !ok {
+		return item
+	}
+	out := make(map[string]any, len(obj)+2)
+	for k, v := range obj {
+		out[k] = v
+	}
+	secret := make([]byte, 24)
+	if _, err := rand.Read(secret); err != nil {
+		// No password: Core refuses the account, which is the safe outcome.
+		delete(out, "password")
+		return out
+	}
+	out["password"] = base64.RawURLEncoding.EncodeToString(secret)
+	out["must_change_password"] = true
 	return out
 }
 

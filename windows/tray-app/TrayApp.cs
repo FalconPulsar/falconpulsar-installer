@@ -2851,6 +2851,13 @@ namespace FalconPulsar.Tray
                 string asideNote = aside.Count > 0
                     ? "\n\nSet aside, not deleted (remove when satisfied):\n• " + string.Join("\n• ", aside)
                     : "";
+                // Accounts made again without their passwords: nobody can use
+                // one until an administrator sets a new password. Shown with
+                // the note above, so it is in every outcome's message.
+                var needPassword = ConfigBackup.LastImportUsersNeedingPassword;
+                if (needPassword.Count > 0)
+                    asideNote = "\n\nThese accounts came back without their passwords, and nobody can sign in to them yet. An administrator must give each one a new password and its roles:\n• "
+                                + string.Join("\n• ", needPassword) + asideNote;
                 if (failed > 0 || dbProblems.Count > 0)
                 {
                     var text = "";

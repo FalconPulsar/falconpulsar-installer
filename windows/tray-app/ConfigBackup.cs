@@ -1164,11 +1164,49 @@ namespace FalconPulsar.Tray
         /// each import; read by the tray to warn instead of a silent "success".</summary>
         public static int LastImportErrorCount;
 
+        /// <summary>Accounts the last import had to create again without their
+        /// passwords (the backup held none, or Core refused the part that holds
+        /// them). Nobody can sign in to one until an administrator gives it a
+        /// new password. Reset at the start of each import.</summary>
+        public static List<string> LastImportUsersNeedingPassword = new List<string>();
+
+        /// <summary>A user from users.json, made ready for POST /api/v1/users.
+        /// That route is only used when the backup's complete bundle (the part
+        /// with the password hashes) is missing or was refused. The list never
+        /// carries a password and Core refuses an account without one, so every
+        /// user used to fail here.
+        ///
+        /// The account gets a random password that is shown and stored nowhere,
+        /// and is marked to change it: the name, e-mail address and full name
+        /// come back, and nobody can sign in until an administrator sets a new
+        /// password. A known or shared default would be an open door instead.</summary>
+        public static JsonObject UserForCreate(JsonObject item)
+        {
+            var secret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(24))
+                .Replace('+', '-').Replace('/', '_');
+            item["password"] = secret;
+            item["must_change_password"] = true;
+            return item;
+        }
+
+        public enum UserCreateOutcome { Created, AlreadyThere, Refused }
+
+        /// <summary>What one user's create came to. Core answers an account
+        /// that is already there with 400 and a sentence, not with 409.</summary>
+        public static UserCreateOutcome UserCreateOutcomeOf(int status, string body)
+        {
+            if (status >= 200 && status < 300) return UserCreateOutcome.Created;
+            if (status == 409 || (body ?? "").Contains("Username already exists"))
+                return UserCreateOutcome.AlreadyThere;
+            return UserCreateOutcome.Refused;
+        }
+
         public static async Task ImportAsync(string inputPath, AdminCredentials creds)
         {
             LastImportErrorCount = 0;
             LastImportSetAside = new List<string>();
             LastImportDatabaseProblems = new List<string>();
+            LastImportUsersNeedingPassword = new List<string>();
             // CoreBaseUrl re-reads FP_REST_PORT from the stack's .env on every
             // call, and this import OVERWRITES that .env partway through — so a
             // backup carrying a different port would send everything after that
@@ -1502,6 +1540,31 @@ namespace FalconPulsar.Tray
                                     // RestoreDatasourceSecretsAsync puts the real
                                     // values back from the admin bundle below.
                                     StripMaskedSecrets(dsConfig);
+                                }
+                                if (sec.key == "users")
+                                {
+                                    var userBody = new StringContent(UserForCreate(stripped).ToJsonString(),
+                                                                     Encoding.UTF8, "application/json");
+                                    try
+                                    {
+                                        var userResp = await http.PostAsync($"{baseUrl}{sec.path}", userBody);
+                                        var answer = await userResp.Content.ReadAsStringAsync();
+                                        switch (UserCreateOutcomeOf((int)userResp.StatusCode, answer))
+                                        {
+                                            case UserCreateOutcome.Created:
+                                                var name = stripped["username"]?.GetValue<string>();
+                                                if (!string.IsNullOrEmpty(name))
+                                                    LastImportUsersNeedingPassword.Add(name);
+                                                break;
+                                            case UserCreateOutcome.AlreadyThere:
+                                                break;
+                                            default:
+                                                LastImportErrorCount++;
+                                                break;
+                                        }
+                                    }
+                                    catch { LastImportErrorCount++; }
+                                    continue;
                                 }
                                 var body = new StringContent(stripped.ToJsonString(),
                                                              Encoding.UTF8, "application/json");

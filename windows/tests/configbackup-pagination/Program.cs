@@ -29,6 +29,7 @@ internal static class Program
         {
             await SeriesImportResults();
             TargetPathsOnImport(isolatedHome);
+            UsersCreatedWithoutTheBundle();
             await Success("default offset advances by item count",
                 ["{\"series\":[{\"id\":1},{\"id\":2}],\"has_more\":true}",
                  "{\"series\":[{\"id\":3}],\"has_more\":true}",
@@ -157,6 +158,30 @@ internal static class Program
             "import: defaults were invented without an install directory");
         passed++;
         File.Delete(envPath);
+    }
+
+    // Users created one by one, when the backup's complete bundle is missing
+    // or refused. Core refuses an account with no password or one shorter than
+    // eight characters, and answers an account that exists with 400.
+    private static void UsersCreatedWithoutTheBundle()
+    {
+        var first = ConfigBackup.UserForCreate(JsonNode.Parse("{\"username\":\"operator-one\",\"email\":\"one@example.com\"}").AsObject());
+        var second = ConfigBackup.UserForCreate(JsonNode.Parse("{\"username\":\"operator-two\"}").AsObject());
+        string one = first["password"].GetValue<string>(), two = second["password"].GetValue<string>();
+        Require(one.Length >= 24 && two.Length >= 24, "users: the password made is not a long random one");
+        Require(one != two, "users: two accounts were given the same password");
+        Require(first["must_change_password"].GetValue<bool>(), "users: not marked to change the password");
+        Require(first["username"].GetValue<string>() == "operator-one" && first["email"].GetValue<string>() == "one@example.com",
+            "users: the entry's own fields were lost");
+        passed += 4;
+
+        Require(ConfigBackup.UserCreateOutcomeOf(201, "{}") == ConfigBackup.UserCreateOutcome.Created, "users: 201 is not created");
+        Require(ConfigBackup.UserCreateOutcomeOf(400, "{\"error\":\"Username already exists\"}") == ConfigBackup.UserCreateOutcome.AlreadyThere,
+            "users: an account that is there was counted as a failure");
+        Require(ConfigBackup.UserCreateOutcomeOf(409, "") == ConfigBackup.UserCreateOutcome.AlreadyThere, "users: 409 is not already there");
+        Require(ConfigBackup.UserCreateOutcomeOf(400, "{\"error\":\"Password must be at least 8 characters\"}") == ConfigBackup.UserCreateOutcome.Refused,
+            "users: a refusal was not counted");
+        passed += 4;
     }
 
     private static async Task SeriesImportResults()
