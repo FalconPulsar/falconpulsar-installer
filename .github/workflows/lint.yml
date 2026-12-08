@@ -103,6 +103,12 @@ jobs:
       - name: Upgrade guard regression tests
         run: python3 scripts/test_upgrade_guards.py
 
+      - name: Rollback rig tests
+        # The rig itself needs Docker and real images. These need neither:
+        # every release a chain asks for is one `rig.sh up` builds, and a
+        # chain the rig holds no releases for is refused before it starts.
+        run: python3 scripts/test_rig_sets.py
+
       - name: Backup key bootstrap tests
         # The installer mints fp backup's SYSTEM_BACKUP-only key. An older
         # Core would mint a full admin key instead; these pin the guards.

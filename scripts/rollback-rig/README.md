@@ -8,7 +8,7 @@ push a host stack out of memory. It publishes no port.
 
 ```bash
 scripts/rollback-rig/rig.sh up
-scripts/rollback-rig/rig.sh run chain1
+scripts/rollback-rig/rig.sh run db
 scripts/rollback-rig/rig.sh results
 scripts/rollback-rig/rig.sh down
 ```
@@ -18,6 +18,25 @@ registry inside the rig (edit `SET_A` and `SET_B` in `images.sh` to current
 releases; Hub keeps only current and previous). A "release" is that registry's
 `:latest` moving, so `fp update` asks a real registry and pulls for real. Budget
 about 25 GB of disk and check `df` first.
+
+## Which chains a rig can run
+
+A rig is brought up for one kind of release, because the test releases share
+names (`canary-b` is "the new release" in both kinds):
+
+| `up` | Sets in `images.sh` | Chains |
+| --- | --- | --- |
+| `rig.sh up` (the default, `RIG_ERA=db`) | B keeps its records in the database (these start on B) | `db`, `installer` |
+| same | A is the last release with SQLite files, B the first with the database | `move`, `second`, `real <folder>` |
+| `RIG_ERA=files rig.sh up` | A and B are both from before the database | `chain1`, `control`, `chain2` to `chain5` |
+
+`rig.sh run` refuses a chain the rig was not brought up for and says which `up`
+it needs. To change kind: `rig.sh down`, then `up` again.
+
+Hub no longer carries a release from before the database, so the chains in the
+last two rows need those images from somewhere else. `images.sh` copies from Hub
+only; with the images already in the rig's registry as `set-a` and `set-b` it
+skips the copy.
 
 ## Canary releases
 
