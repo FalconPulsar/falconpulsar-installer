@@ -138,6 +138,11 @@ func Run() error {
 		stopPoll: make(chan struct{}),
 	}
 	a.build()
+	// A stack installed with sudo belongs to another account than the one at
+	// this console (or fp was started as root): say so before anything else.
+	if title, body := actions.OwnerNotice(); title != "" {
+		a.showMessage(title, body, true)
+	}
 	a.startPolling()
 	defer close(a.stopPoll)
 	return a.tv.Run()
@@ -1123,6 +1128,7 @@ func (a *App) pushUpdateCheckModal(res actions.UpdateCheckResult, text string) {
 // inherit registry-auth re-probe + backoff retry + healthcheck wait.
 func (a *App) applyUpdates() {
 	a.tv.Suspend(func() {
+		cli.PrintOwnerNotice(os.Stderr)
 		if err := rollback.Apply(context.Background(), rollback.ApplyOptions{
 			FPVersion: cli.Version, Stdout: os.Stdout, Stderr: os.Stderr,
 		}); err != nil {

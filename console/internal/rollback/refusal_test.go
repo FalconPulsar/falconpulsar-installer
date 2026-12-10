@@ -6,16 +6,18 @@ package rollback
 import (
 	"bytes"
 	"context"
+	"io/fs"
 	"os"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/falconpulsar/falconpulsar-installer/console/internal/actions"
 )
 
-// An fp run by an account that may not write the rollback folder refuses the
-// update. It prints no warning about a folder it never made, and the refusal
-// is the command to type.
-func TestAFolderFpMayNotWriteRefusesWithTheCommand(t *testing.T) {
+// An fp that may not write the rollback folder refuses the update, and prints
+// no warning about a folder it never made.
+func TestAFolderFpMayNotWriteRefusesAndWarnsOfNothing(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("needs an account that file modes hold for")
 	}
@@ -35,14 +37,8 @@ func TestAFolderFpMayNotWriteRefusesWithTheCommand(t *testing.T) {
 	if err == nil {
 		t.Fatal("the update went on without a point")
 	}
-	msg := err.Error()
-	for _, want := range []string{"belongs to", "this fp runs as", "sudo FP_HOME=" + w.home + " ", " update --apply", "nothing was changed"} {
-		if !strings.Contains(msg, want) {
-			t.Errorf("the refusal lacks %q:\n%s", want, msg)
-		}
-	}
-	if strings.Contains(msg, "the stack's owner (") {
-		t.Errorf("the refusal still leaves the command to the reader:\n%s", msg)
+	if !strings.Contains(err.Error(), "nothing was changed") {
+		t.Errorf("err = %v", err)
 	}
 	if warned.Len() != 0 {
 		t.Errorf("a warning about a point that was never made:\n%s", warned.String())
@@ -50,6 +46,34 @@ func TestAFolderFpMayNotWriteRefusesWithTheCommand(t *testing.T) {
 	for ref := range f.images {
 		if strings.Contains(ref, TagPrefix) {
 			t.Errorf("%s left behind", ref)
+		}
+	}
+}
+
+// Run by an account the stack does not belong to, the refusal is the line to
+// type: fp as the stack's account, never as root.
+func TestTheRefusalForAnotherAccountIsTheLineToType(t *testing.T) {
+	r := actions.Runner{Home: "/home/falconpulsar", Owner: "falconpulsar", OwnerUID: 982, Me: "operator", MyUID: 1001,
+		DockerGroup: true, Exe: "/home/falconpulsar/bin/fp"}
+	denied := &fs.PathError{Op: "mkdir", Path: "/home/falconpulsar/rollback/x", Err: fs.ErrPermission}
+	msg := refusalFor(r, true, "/home/falconpulsar/rollback", "/home/falconpulsar/rollback/x", denied).Error()
+	for _, want := range []string{
+		"/home/falconpulsar/rollback belongs to falconpulsar, and this fp runs as operator",
+		"as falconpulsar, not as root",
+		"sudo -u falconpulsar -g docker -H env FP_HOME=/home/falconpulsar /home/falconpulsar/bin/fp update --apply",
+		"nothing was changed",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the refusal lacks %q:\n%s", want, msg)
+		}
+	}
+	// The stack's own account, and root, get the failure's own words.
+	for _, same := range []actions.Runner{
+		{Owner: "falconpulsar", OwnerUID: 982, Me: "falconpulsar", MyUID: 982},
+		{Owner: "falconpulsar", OwnerUID: 982, Me: "root", MyUID: 0},
+	} {
+		if msg := refusalFor(same, true, "/r", "/r/x", denied).Error(); strings.Contains(msg, "sudo") {
+			t.Errorf("%s was sent to sudo:\n%s", same.Me, msg)
 		}
 	}
 }
@@ -71,18 +95,5 @@ func TestAnotherFailureKeepsItsOwnWords(t *testing.T) {
 	}
 	if warned.Len() != 0 {
 		t.Errorf("a warning about a point that was never made:\n%s", warned.String())
-	}
-}
-
-func TestShellWord(t *testing.T) {
-	for in, want := range map[string]string{
-		"/home/falconpulsar/bin/fp": "/home/falconpulsar/bin/fp",
-		"/home/a b/fp":              "'/home/a b/fp'",
-		"/home/it's/fp":             `'/home/it'\''s/fp'`,
-		"":                          "''",
-	} {
-		if got := shellWord(in); got != want {
-			t.Errorf("shellWord(%q) = %q, want %q", in, got, want)
-		}
 	}
 }

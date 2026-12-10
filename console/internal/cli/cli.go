@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -57,6 +58,18 @@ func Root(runTUI func() error) *cobra.Command {
 		Version:       Version,
 		SilenceUsage:  true,
 		SilenceErrors: false,
+		// The commands that write the stack's files say first when fp does
+		// not run as the account the stack belongs to.
+		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
+			if !writesTheStack[cmd.Name()] {
+				return
+			}
+			// fp update alone only looks; --apply is what writes.
+			if f := cmd.Flags().Lookup("apply"); cmd.Name() == "update" && f != nil && f.Value.String() != "true" {
+				return
+			}
+			PrintOwnerNotice(cmd.ErrOrStderr())
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// No subcommand → launch TUI
 			return runTUI()
@@ -1544,4 +1557,19 @@ func isTTY() bool {
 		return false
 	}
 	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+// writesTheStack names the commands that write the stack's files.
+var writesTheStack = map[string]bool{
+	"update": true, "rollback": true, "backup": true, "restore": true, "cleanup": true, "import": true,
+}
+
+// PrintOwnerNotice writes, when fp does not run as the account the stack
+// belongs to, who that account is and the line to type (actions.Runner).
+func PrintOwnerNotice(w io.Writer) {
+	title, body := actions.OwnerNotice()
+	if title == "" {
+		return
+	}
+	fmt.Fprintf(w, "⚠ %s\n\n%s\n\n", title, body)
 }

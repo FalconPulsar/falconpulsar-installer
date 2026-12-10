@@ -3,7 +3,7 @@
 # Host side of the rollback rig. See README.md.
 #   rig.sh up       start the docker-in-docker container, load images and binaries
 #   rig.sh load     rebuild the fp binaries and copy the rig's scripts in again
-#   rig.sh run <move|db|config|installer|second>  a stack with the database (chains-db.sh)
+#   rig.sh run <move|db|config|operator|installer|second>  a stack with the database (chains-db.sh)
 #   rig.sh run <chain1|control|chain2|chain3|chain4|chain5>   two sets from before it (chains.sh);
 #                   needs a rig brought up with RIG_ERA=files
 #   rig.sh real <folder>   the chain on a copy of a real installation, network cut (chains-real.sh)
@@ -87,7 +87,7 @@ case "${1:-}" in
     load) load ;;
     run)
         case "${2:-}" in
-            move|db|config|installer|second) need_era db "$2"; docker exec "$NAME" bash /rig/chains-db.sh "$2" ;;
+            move|db|config|operator|installer|second) need_era db "$2"; docker exec "$NAME" bash /rig/chains-db.sh "$2" ;;
             chain1|control|chain2|chain3|chain4|chain5) need_era files "$2"; docker exec "$NAME" bash /rig/chains.sh "$2" ;;
             *) sed -n 3,18p "$0"; exit 2 ;;
         esac ;;

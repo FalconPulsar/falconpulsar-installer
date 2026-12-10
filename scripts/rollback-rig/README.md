@@ -26,7 +26,7 @@ names (`canary-b` is "the new release" in both kinds):
 
 | `up` | Sets in `images.sh` | Chains |
 | --- | --- | --- |
-| `rig.sh up` (the default, `RIG_ERA=db`) | B keeps its records in the database (these start on B) | `db`, `config`, `installer` |
+| `rig.sh up` (the default, `RIG_ERA=db`) | B keeps its records in the database (these start on B) | `db`, `config`, `operator`, `installer` |
 | same | A is the last release with SQLite files, B the first with the database | `move`, `second`, `real <folder>` |
 | `RIG_ERA=files rig.sh up` | A and B are both from before the database | `chain1`, `control`, `chain2` to `chain5` |
 
@@ -56,6 +56,7 @@ out of the point and Core's data directory out of the rollback.
 | Chain | What it does |
 | --- | --- |
 | `config` | The default point: the archive holds the configuration and a copy of Core's catalog, and none of Core's history. Update, rollback with Core's data left alone (the points written after the update are still there), the older Core takes new points and keeps them across a restart, forward again; then `--with-history`, whose rollback returns Core's data |
+| `operator` | An account in the stack's group and Docker's that does not own the stack, as a Linux install made with sudo leaves the person who installed. Its update is refused with whose stack it is and the line that runs fp as the stack's account, never as root; that line, typed, updates, and leaves nothing in the stack to root or to the operator. Again with a stack account outside Docker's group (`-g docker`), and fp started as root |
 | `chain1` | Update, no-op update, rollback, stays on A through stop/start/restart, forward again, the next update replaces the point, `--list`, `--forget` |
 | `control` | `fp restore` from `main` with the new software running. Its checks show the old way going wrong, which proves chain 1's checks can see it |
 | `chain2` | A release that crashes; refusals that touch nothing (damaged archive, missing kept image, no `--yes`); `fp rollback` killed with SIGKILL while placing data, then finished |
