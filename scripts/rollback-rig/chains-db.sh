@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # The rollback rig's scenarios for a stack with the database. Runs INSIDE the
 # docker-in-docker container.
-#   bash /rig/chains-db.sh <move|db|installer|second>
+#   bash /rig/chains-db.sh <move|db|config|installer|second>
 # Each chain starts from a fresh real stack and appends PASS/FAIL lines to
 # /rig/out/results.txt.
 #
@@ -10,6 +10,9 @@
 #              Update (the move), roll back across it, go forward again.
 #   db         both sides keep their records in the database. Update, roll
 #              back with fp rollback killed while it places the data, finish.
+#   config     the default point: the configuration and none of Core's
+#              history. Update, roll back with Core's data left alone, go
+#              forward, then the same with --with-history.
 #   installer  the installer's Upgrade in place takes the point itself
 #              (fp rollback --take / --settle), then fp rollback returns.
 #   second     the move fails half way, the files change, and the second
@@ -198,6 +201,99 @@ db() {
     done
 }
 
+# ── The default point: the configuration, and none of Core's history ───────
+# archive_names <point>: the entries of the point's archive, one per line.
+archive_names() { tar -tzf "$H/rollback/$1/data.tar.gz" 2>/dev/null; }
+
+config() {
+    say "CHAIN config: the default point keeps the configuration, and a rollback leaves Core's data alone"
+    start_on set-b
+    # The rig's .env asks for the full point, which the other chains check.
+    # This chain runs on the default.
+    asfp "sed -i '/^FP_UPDATE_ROLLBACK=/d' '$H/.env'"
+    SHA_0=$(stack_shas)
+    local svc out rc p names t_rollback
+    release canary-b
+
+    say "fp update --apply, on the default"
+    out=$(fp_new update --apply 2>&1); rc=$?
+    printf '%s\n' "$out" | sed 's/^/    /' | tail -20
+    expect_eq "c.1 fp update --apply exits 0" "$rc" 0
+    expect_contains "c.2 it says the history stays where it is" "$out" "history stays where it is"
+    expect_contains "c.3 it says the update replaces Core, and names the way to keep the history" "$out" "--with-history"
+    wait_healthy 420
+    p=$(ls "$H/rollback" | grep -v IN_PROGRESS | head -1)
+    expect_eq "c.4 one point exists, applied" "$(jq -r .state "$H/rollback/$p/point.json")" applied
+    expect_eq "c.5 the point says its archive is configuration only" "$(jq -r .data.scope "$H/rollback/$p/point.json")" config
+    names=$(archive_names "$p")
+    expect_eq "c.6 the archive holds nothing under core/" "$(printf '%s\n' "$names" | grep -c '^core/')" 0
+    expect_eq "c.7 the archive holds none of Core's history" "$(printf '%s\n' "$names" | grep -cE '/(fractal|wal|blobs)/')" 0
+    expect_eq "c.8 the archive holds a copy of Core's catalog" "$(printf '%s\n' "$names" | grep -c '^core-config/meta/catalog.fpm$')" 1
+    expect_eq "c.9 the archive holds the database" "$(printf '%s\n' "$names" | grep -c '^postgres/')" 1
+    expect_eq "c.10 the point does not list core among what it restores" "$(jq -r '.data.services|index("core")' "$H/rollback/$p/point.json")" null
+    say "the archive: $(du -h "$H/rollback/$p/data.tar.gz" | cut -f1); Core's data directory: $(du -sh "$H/data" | cut -f1)"
+    expect_ne "c.11 the new software ran on the data (canary fired)" "$(canary_lines_since 0 | wc -l | tr -d ' ')" 0
+
+    mark_db 2 after-update
+    expect_eq "c.12 Core holds the after-update points" "$(core_count 2)" 100
+    for svc in gateway engine copilot; do
+        expect_eq "c.13 $svc's record holds both marks" "$(db_marks_of "$svc")" "before-update,after-update"
+    done
+
+    say "fp rollback"
+    t_rollback=$(date +%s)
+    out=$(fp_new rollback --yes 2>&1); rc=$?
+    printf '%s\n' "$out" | sed 's/^/    /' | tail -30
+    expect_eq "c.14 fp rollback exits 0" "$rc" 0
+    expect_contains "c.15 the plan says Core's data directory is not touched" "$out" "Core's data directory is not touched"
+    expect_contains "c.16 the end says it was left as it is" "$out" "Core's data directory was left as it is"
+    wait_healthy 420
+    expect_eq "c.17 every container runs the image it ran before" "$(running_images)" "$IMG_0"
+    expect_eq "c.18 the stack files are the earlier ones" "$(stack_shas)" "$SHA_0"
+    for svc in gateway engine copilot; do
+        expect_eq "c.19 $svc's record holds only the before-update mark" "$(db_marks_of "$svc")" before-update
+    done
+    expect_eq "c.20 the Gateway's schema carries no change by the newer software" "$(db_has_table gateway rig_migrated_by_new)" 0
+    # Core's data was not put back: what was written after the update is still there.
+    expect_eq "c.21 Core still returns the before-update points" "$(core_count 1)" 100
+    expect_eq "c.22 Core still returns the after-update points" "$(core_count 2)" 100
+    expect_eq "c.23 Core's data directory was not set aside" "$(ls -d "$H"/data.pre-restore-* "$H"/data/.pre-restore-* 2>/dev/null | wc -l | tr -d ' ')" 0
+    expect_eq "c.24 no new-software canary fired after the rollback began" "$(canary_lines_since "$t_rollback" | wc -l | tr -d ' ')" 0
+    expect_eq "c.25 the guard is gone" "$([ -e "$H/rollback/IN_PROGRESS" ] && echo there || echo gone)" gone
+
+    say "the older Core takes new points, keeps them across a restart, and fp update goes forward again"
+    mark_db 3 after-rollback
+    expect_eq "c.26 the older Core takes points written after the rollback" "$(core_count 3)" 100
+    asfp "docker compose $PROFILES restart core" >/dev/null 2>&1
+    wait_healthy 240
+    expect_eq "c.27 and holds them after a restart" "$(core_count 3)" 100
+    expect_eq "c.28 with everything written before" "$(core_count 1),$(core_count 2)" "100,100"
+    out=$(fp_new update --apply 2>&1); rc=$?
+    printf '%s\n' "$out" | sed 's/^/    /' | tail -6
+    expect_eq "c.29 fp update --apply goes forward again" "$rc" 0
+    wait_healthy 420
+    expect_eq "c.30 the newer Core holds every point" "$(core_count 1),$(core_count 2),$(core_count 3)" "100,100,100"
+
+    say "--with-history: Core's whole data directory, and a rollback that puts it back"
+    out=$(fp_new rollback --yes 2>&1); rc=$?
+    expect_eq "c.31 fp rollback returns again" "$rc" 0
+    wait_healthy 420
+    out=$(fp_new update --apply --with-history 2>&1); rc=$?
+    printf '%s\n' "$out" | sed 's/^/    /' | tail -8
+    expect_eq "c.32 fp update --apply --with-history exits 0" "$rc" 0
+    wait_healthy 420
+    p=$(ls "$H/rollback" | grep -v IN_PROGRESS | tail -1)
+    expect_eq "c.33 its point says full" "$(jq -r .data.scope "$H/rollback/$p/point.json")" full
+    expect_ne "c.34 its archive holds Core's history" "$(archive_names "$p" | grep -c '^core/fractal/')" 0
+    mark_db 4 after-full-update
+    expect_eq "c.35 Core holds the points written after it" "$(core_count 4)" 100
+    out=$(fp_new rollback --yes 2>&1); rc=$?
+    expect_eq "c.36 fp rollback exits 0" "$rc" 0
+    wait_healthy 420
+    expect_eq "c.37 a full point takes those points out of the running stack" "$(core_count 4)" 0
+    expect_eq "c.38 and keeps what the point held" "$(core_count 1),$(core_count 2),$(core_count 3)" "100,100,100"
+}
+
 # ── The installer's Upgrade in place ───────────────────────────────────────
 installer() {
     say "CHAIN installer: Upgrade in place takes the point, fp rollback returns"
@@ -358,7 +454,7 @@ second() {
 }
 
 case "${1:-}" in
-    move|db|installer|second) "$1" ;;
+    move|db|config|installer|second) "$1" ;;
     *) sed -n 4,19p "$0"; exit 2 ;;
 esac
 say "DONE $1: $(grep -c '^PASS' "$RESULTS") pass, $(grep -c '^FAIL' "$RESULTS") fail so far"
