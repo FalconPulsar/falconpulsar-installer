@@ -26,7 +26,7 @@ names (`canary-b` is "the new release" in both kinds):
 
 | `up` | Sets in `images.sh` | Chains |
 | --- | --- | --- |
-| `rig.sh up` (the default, `RIG_ERA=db`) | B keeps its records in the database (these start on B) | `db`, `installer` |
+| `rig.sh up` (the default, `RIG_ERA=db`) | B keeps its records in the database (these start on B) | `db`, `config`, `installer` |
 | same | A is the last release with SQLite files, B the first with the database | `move`, `second`, `real <folder>` |
 | `RIG_ERA=files rig.sh up` | A and B are both from before the database | `chain1`, `control`, `chain2` to `chain5` |
 
@@ -48,14 +48,14 @@ the restored data" something the rig can see, whatever a given release migrates.
 
 ## The chains
 
-The rig's `.env` sets `FP_UPDATE_ROLLBACK=full`: the chains check that data
-comes back, Core's history included, which is what `full` keeps. The default
-(`config`) leaves Core's history out of the point and Core's data directory out
-of the rollback; no chain covers it yet, and the unit tests in
-`console/internal/rollback` and `console/internal/databackup` do.
+The rig's `.env` sets `FP_UPDATE_ROLLBACK=full`: most chains check that data
+comes back, Core's history included, which is what `full` keeps. The `config`
+chain removes that line and runs on the default, which leaves Core's history
+out of the point and Core's data directory out of the rollback.
 
 | Chain | What it does |
 | --- | --- |
+| `config` | The default point: the archive holds the configuration and a copy of Core's catalog, and none of Core's history. Update, rollback with Core's data left alone (the points written after the update are still there), the older Core takes new points and keeps them across a restart, forward again; then `--with-history`, whose rollback returns Core's data |
 | `chain1` | Update, no-op update, rollback, stays on A through stop/start/restart, forward again, the next update replaces the point, `--list`, `--forget` |
 | `control` | `fp restore` from `main` with the new software running. Its checks show the old way going wrong, which proves chain 1's checks can see it |
 | `chain2` | A release that crashes; refusals that touch nothing (damaged archive, missing kept image, no `--yes`); `fp rollback` killed with SIGKILL while placing data, then finished |
