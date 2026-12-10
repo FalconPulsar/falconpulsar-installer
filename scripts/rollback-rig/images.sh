@@ -13,8 +13,8 @@ set -euo pipefail
 # the last release that kept the services' records in SQLite files, set B the
 # first that keeps them in the database. The database image has no version
 # tags; both sets carry :latest.
-SET_A="core=0.1.4-alpha.160 ui=0.1.4-alpha.330 ai-gateway=0.1.4-alpha.189 ai-engine=0.1.4-alpha.193 copilot=0.1.82 mcp=0.1.1 postgres=latest"
-SET_B="core=0.1.4-alpha.161 ui=0.1.4-alpha.331 ai-gateway=0.1.4-alpha.190 ai-engine=0.1.4-alpha.194 copilot=0.1.83 mcp=0.1.2 postgres=latest"
+SET_A="core=0.1.4-alpha.160 ui=0.1.4-alpha.330 ai-gateway=0.1.4-alpha.189 ai-engine=0.1.4-alpha.193 copilot=0.1.83 mcp=0.1.2 postgres=latest"
+SET_B="core=0.1.4-alpha.161 ui=0.1.4-alpha.331 ai-gateway=0.1.4-alpha.190 ai-engine=0.1.4-alpha.194 copilot=0.1.4-alpha.84 mcp=0.1.4-alpha.3 postgres=latest"
 
 if ! docker inspect rig-registry >/dev/null 2>&1; then
     docker run -d --name rig-registry --restart=always \
