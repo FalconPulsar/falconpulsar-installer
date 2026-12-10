@@ -10,6 +10,9 @@
 #              Update (the move), roll back across it, go forward again.
 #   db         both sides keep their records in the database. Update, roll
 #              back with fp rollback killed while it places the data, finish.
+#   operator   an account in the stack's group and Docker's that does not own
+#              the stack: fp says whose stack it is and gives the line that
+#              runs it as the stack's account, never as root
 #   config     the default point: the configuration and none of Core's
 #              history. Update, roll back with Core's data left alone, go
 #              forward, then the same with --with-history.
@@ -453,8 +456,82 @@ second() {
     wait_healthy 120
 }
 
+# ── An operator who does not own the stack ─────────────────────────────────
+#
+# A Linux install is made with sudo and gives the stack to an account of its
+# own. The person who installed works from another login, in that account's
+# group and in Docker's: the stack's folder is 0750, so that login reads it
+# and writes nothing in it. fp says so, and gives the line that runs it as the
+# stack's account, never as root.
+asop() { su op -s /bin/bash -c "cd /tmp; FP_HOME='$H' $*"; }
+perm() { stat -c '%a %U %G' "$1" 2>/dev/null; }
+the_line() { printf '%s\n' "$1" | grep -o 'sudo -u .* update --apply' | head -1; }
+
+operator() {
+    say "CHAIN operator: an account in the stack's group and Docker's, which does not own the stack"
+    start_on set-b
+    asfp "sed -i '/^FP_UPDATE_ROLLBACK=/d' '$H/.env'"
+    command -v sudo >/dev/null 2>&1 || apk add -q sudo
+    id op >/dev/null 2>&1 || adduser -D -s /bin/bash op
+    addgroup op fp 2>/dev/null || true
+    addgroup op docker 2>/dev/null || true
+    printf 'op ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/op; chmod 440 /etc/sudoers.d/op
+    chmod 750 "$H" "$H/data"
+    chmod 640 "$H/.env"
+    local out rc p before line
+    release canary-b
+
+    say "the operator updates from their own login"
+    before=$(docker ps -q | sort | tr '\n' ' ')
+    out=$(asop "/rig/fp update --apply" 2>&1); rc=$?
+    printf '%s\n' "$out" | sed 's/^/    /' | tail -16
+    expect_ne "o.1 the update is refused" "$rc" 0
+    expect_contains "o.2 fp says first whose stack this is" "$out" "This stack belongs to fp"
+    expect_contains "o.3 and who is at the keyboard" "$out" "you are op"
+    line=$(the_line "$out")
+    expect_eq "o.4 the line to type runs fp as the stack's account" "$line" "sudo -u fp -H env FP_HOME=$H /rig/fp update --apply"
+    expect_not_contains "o.5 no line runs fp as root" "$out" "sudo FP_HOME"
+    expect_not_contains "o.6 no warning about a folder that was never made" "$out" "could not remove"
+    expect_contains "o.7 it says nothing was changed" "$out" "nothing was changed"
+    expect_eq "o.8 no container was replaced" "$(docker ps -q | sort | tr '\n' ' ')" "$before"
+
+    say "the operator types the line"
+    out=$(su op -s /bin/bash -c "cd /tmp; $line" 2>&1); rc=$?
+    printf '%s\n' "$out" | sed 's/^/    /' | grep -v Container | tail -8
+    expect_eq "o.9 it exits 0" "$rc" 0
+    expect_not_contains "o.10 and says nothing about another account" "$out" "This stack belongs to"
+    wait_healthy 420
+    p=$(ls "$H/rollback" | grep -v IN_PROGRESS | head -1)
+    expect_eq "o.11 the point is the stack's account's alone" "$(perm "$H/rollback/$p")" "700 fp fp"
+    expect_eq "o.12 it is applied" "$(jq -r .state "$H/rollback/$p/point.json")" applied
+    expect_eq "o.13 its archive holds a copy of Core's catalog" "$(archive_names "$p" | grep -c '^core-config/meta/catalog.fpm$')" 1
+    expect_eq "o.14 nothing in the stack belongs to root" "$(find "$H" -user root 2>/dev/null | wc -l | tr -d ' ')" 0
+    expect_eq "o.15 nothing in the stack belongs to the operator" "$(find "$H" -user op 2>/dev/null | wc -l | tr -d ' ')" 0
+
+    say "a stack account that is not in Docker's group, as the Linux installer leaves it"
+    delgroup fp docker
+    release set-b
+    out=$(asop "/rig/fp update --apply" 2>&1); rc=$?
+    expect_ne "o.16 the update is refused" "$rc" 0
+    line=$(the_line "$out")
+    expect_eq "o.17 the line names Docker's group" "$line" "sudo -u fp -g docker -H env FP_HOME=$H /rig/fp update --apply"
+    out=$(su op -s /bin/bash -c "cd /tmp; $line" 2>&1); rc=$?
+    printf '%s\n' "$out" | sed 's/^/    /' | grep -v Container | tail -8
+    expect_eq "o.18 the line exits 0" "$rc" 0
+    wait_healthy 420
+    expect_eq "o.19 one point is kept" "$(ls "$H/rollback" | grep -vc IN_PROGRESS)" 1
+    expect_eq "o.20 nothing in the stack belongs to root" "$(find "$H" -user root 2>/dev/null | wc -l | tr -d ' ')" 0
+    addgroup fp docker
+
+    say "fp started as root"
+    out=$(cd /tmp && FP_HOME="$H" /rig/fp rollback --list 2>&1); rc=$?
+    printf '%s\n' "$out" | sed 's/^/    /' | head -8
+    expect_contains "o.21 it says it is running as root" "$out" "fp is running as root"
+    expect_contains "o.22 and gives the line for the stack's account" "$out" "sudo -u fp -H env FP_HOME=$H /rig/fp"
+}
+
 case "${1:-}" in
-    move|db|config|installer|second) "$1" ;;
+    move|db|config|operator|installer|second) "$1" ;;
     *) sed -n 4,19p "$0"; exit 2 ;;
 esac
 say "DONE $1: $(grep -c '^PASS' "$RESULTS") pass, $(grep -c '^FAIL' "$RESULTS") fail so far"

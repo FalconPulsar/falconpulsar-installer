@@ -1495,6 +1495,47 @@ if [ "$HEALTH_OK" = "false" ]; then
     log_warn "some containers are still starting — they may need a few more seconds"
 fi
 
+# _fp_owner_notice
+#   What the closing summary says about who the stack belongs to.
+#
+#   An install made with sudo (every native Linux install) gives the stack an
+#   account of its own. The person who installed works from another login, in
+#   that account's group and in Docker's: that login reads the stack and
+#   writes nothing in it, and root writes files the stack's account cannot
+#   read later. fp is meant to run as the stack's account, never as root, so
+#   the summary says which account that is and gives the line to type.
+#   The fp console and the commands that write the stack say the same
+#   (console/internal/actions/owner.go).
+_fp_owner_notice() {
+    local human="${SUDO_USER:-}" group="" line
+    if [ "$FP_USER" = "root" ]; then
+        printf '  %s▸ This stack was installed as root%s\n' "${FP_C_YELLOW}${FP_C_BOLD}" "${FP_C_RESET}"
+        printf '    Its files belong to root, so everything fp does here runs as root.\n'
+        printf '    FalconPulsar is meant to belong to an ordinary account: run this\n'
+        printf '    installer with sudo from your own login, and it gives the stack an\n'
+        printf '    account of its own.\n\n'
+        return 0
+    fi
+    # Nothing to say when the stack belongs to the person who installed it.
+    if [ "$FP_INSTALL_MODEL" != "service-user" ] && { [ -z "$human" ] || [ "$human" = "$FP_USER" ]; }; then
+        return 0
+    fi
+    if getent group docker >/dev/null 2>&1 && ! id -nG "$FP_USER" 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+        group=" -g docker"
+    fi
+    line="sudo -u ${FP_USER}${group} -H env FP_HOME=${FP_HOME} ${FP_HOME}/bin/fp"
+    printf '  %s▸ This stack belongs to the %s account%s\n' "${FP_C_YELLOW}${FP_C_BOLD}" "$FP_USER" "${FP_C_RESET}"
+    if [ -n "$human" ] && [ "$human" != "root" ]; then
+        printf '    You installed with sudo, so its files belong to %s, not to %s.\n' "$FP_USER" "$human"
+    else
+        printf '    You installed as root, so its files belong to %s, an account of its own.\n' "$FP_USER"
+    fi
+    printf '    From your own login: fp status, logs, start, stop and restart.\n'
+    printf '    Update, rollback, backup, restore and cleanup write the stack'"'"'s files.\n'
+    printf '    Run them as %s, not as root:\n\n' "$FP_USER"
+    printf '        %s%s update --apply%s\n\n' "${FP_C_BOLD}" "$line" "${FP_C_RESET}"
+}
+
 # ── Done ────────────────────────────────────────────────────────────────────
 HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"   # || true: a busybox hostname w/o -I must not abort the final success banner
 [ -z "$HOST_IP" ] && HOST_IP="localhost"
@@ -1529,6 +1570,7 @@ fi)
     ${FP_C_DIM}If you prefer the full path:${FP_C_RESET}
         ${FP_HOME}/bin/fp status
 
+$(_fp_owner_notice)
   Control the stack with fp:
     fp                          # interactive console (TUI)
     fp status                   # stack status
