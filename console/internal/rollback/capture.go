@@ -271,15 +271,19 @@ func (w world) capture(ctx context.Context, o ApplyOptions, scope string) (_ *Po
 		return nil, err
 	}
 
+	// The point's own folder comes first. When it cannot be made nothing of
+	// the point exists yet, so there is nothing to clean up and nothing to
+	// warn about; a folder made halfway is taken back quietly.
+	if err := os.MkdirAll(filepath.Join(p.dir, stackDir), 0o700); err != nil {
+		_ = os.RemoveAll(p.dir)
+		return nil, w.cannotKeep(p.dir, err)
+	}
 	// From here there is something to clean up.
 	defer func() {
 		if err != nil {
 			w.drop(context.WithoutCancel(ctx), p)
 		}
 	}()
-	if err := os.MkdirAll(filepath.Join(p.dir, stackDir), 0o700); err != nil {
-		return nil, fmt.Errorf("cannot keep a rollback point in %s: %w. Run the update as the stack's owner (nothing was changed)", p.dir, err)
-	}
 	_ = os.Chmod(w.root(), 0o700)
 	_ = os.Chmod(p.dir, 0o700)
 	if err := w.copyStack(p, cfg); err != nil {
