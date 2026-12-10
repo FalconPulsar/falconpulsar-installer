@@ -880,7 +880,9 @@ fp_try_upgrade_fastpath() {
 
 # ── The way back from an upgrade in place ───────────────────────────────
 # Before the upgrade changes anything, fp takes a rollback point: the running
-# images under a local tag, the stack files, and a backup of the data.
+# images under a local tag, the stack files, and a backup of the configuration
+# (the database, the services' own data, a copy of Core's catalog). Core's
+# history stays where it is, and a rollback leaves Core's data directory alone.
 # `fp rollback` returns to it. The same point `fp update --apply` takes.
 #
 # It needs an fp that can take one: the one this installer brought
@@ -889,7 +891,7 @@ fp_try_upgrade_fastpath() {
 # point is exactly what this upgrade replaces.
 #
 # FP_SKIP_ROLLBACK_POINT=1 passes the step over. FP_UPDATE_ROLLBACK in .env
-# (full, images, off) is fp's own switch and is honoured by fp.
+# (config, full, images, off) is fp's own switch and is honoured by fp.
 _fp_rollback_capable_fp() {
     local home="$1" candidate
     # The installer may run as root, and the fp in the stack's folder belongs

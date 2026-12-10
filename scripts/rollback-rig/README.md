@@ -48,6 +48,12 @@ the restored data" something the rig can see, whatever a given release migrates.
 
 ## The chains
 
+The rig's `.env` sets `FP_UPDATE_ROLLBACK=full`: the chains check that data
+comes back, Core's history included, which is what `full` keeps. The default
+(`config`) leaves Core's history out of the point and Core's data directory out
+of the rollback; no chain covers it yet, and the unit tests in
+`console/internal/rollback` and `console/internal/databackup` do.
+
 | Chain | What it does |
 | --- | --- |
 | `chain1` | Update, no-op update, rollback, stays on A through stop/start/restart, forward again, the next update replaces the point, `--list`, `--forget` |

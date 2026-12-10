@@ -65,7 +65,35 @@ const (
 	CoreCold        = "cold"
 	CoreNotCaptured = "not-captured"
 	CoreSkipped     = "skipped"
+	// CoreConfig: the archive holds Core's configuration (its catalog and the
+	// small files beside it) and none of its history.
+	CoreConfig = "config"
 )
+
+// coreConfigPrefix is where Core's configuration sits in an archive. It is not
+// "core/", so no restore places it: see configOnlyNote.
+const coreConfigPrefix = "core-config"
+
+// configOnlyNote is what the manifest, and an operator, read about a
+// configuration-only copy of Core.
+//
+// It is never put back by fp restore or fp rollback. Core takes the position
+// its next write gets in the write-ahead log from that log's records and from
+// the catalog. A stopped Core has an empty log, so an older catalog put back
+// under history that went on gives a position below the one the history files
+// carry, and they refuse it. The copy is there for a recovery done by hand.
+const configOnlyNote = "history left in place; kept for a recovery by hand, never put back by fp restore or fp rollback"
+
+// coreConfigPath reports whether rel (slash-separated, relative to Core's data
+// directory) is configuration: a file at the top of the directory (settings,
+// the database header, the alarm log), an attachment, or something in meta/.
+// Everything else is history: the partitions, the write-ahead log, the blobs.
+func coreConfigPath(rel string) bool {
+	if !strings.Contains(rel, "/") {
+		return true
+	}
+	return strings.HasPrefix(rel, "attachments/") || strings.HasPrefix(rel, "meta/")
+}
 
 // CoreCapture records how Core's data directory got into the archive. An
 // archive whose manifest lists core but has no CoreCapture was made by an
@@ -103,6 +131,11 @@ func (c CoreCapture) Semantics() string {
 		return fmt.Sprintf("cold-copy (Core stopped %d s)", c.StoppedSeconds)
 	case CoreSkipped:
 		return "not captured — excluded with --skip-core"
+	case CoreConfig:
+		if c.LeaseID == "" {
+			return "configuration only (Core was not running; " + configOnlyNote + ")"
+		}
+		return fmt.Sprintf("configuration only (Core backup lease %s, catalog sequence %d; %s)", c.LeaseID, c.CatalogSequence, configOnlyNote)
 	default:
 		return "not captured — " + c.Reason
 	}
@@ -142,10 +175,15 @@ func backupCore(ctx context.Context, e Env, tw *tar.Writer, opts BackupOptions) 
 			Reason: fmt.Sprintf("Core's data directory %s does not exist", e.CoreDir)}, nil
 	}
 	if !e.ContainerRunning(ctx, coreContainer) {
+		if opts.CoreConfigOnly {
+			return configAtRest(ctx, e, tw, opts)
+		}
 		return coldCopyAtRest(ctx, e, tw, opts)
 	}
 
-	why, cause, mayStop := "", CauseNoKey, true
+	// A configuration-only copy never stops Core: the plant is not paused for
+	// a copy nothing puts back.
+	why, cause, mayStop := "", CauseNoKey, !opts.CoreConfigOnly
 	if e.BackupKey == "" {
 		why, cause = keyless(ctx, e, "there is no backup key ("+BackupKeyEnv+") in the stack's .env: run fp backup once in a terminal to create it, or re-run the installer")
 	} else {
@@ -267,13 +305,25 @@ func leaseCopy(ctx context.Context, e Env, tw *tar.Writer, cl *coreClient, l Lea
 	if err := l.check(); err != nil {
 		return capture, err
 	}
-	logf(opts, "core: live copy under backup lease %s (%d files, %s); ingest goes on",
-		l.ID, len(l.Files), humanBytes(l.TotalBytes))
+	prefix := "core"
+	if opts.CoreConfigOnly {
+		prefix = coreConfigPrefix
+		logf(opts, "core: configuration only, under backup lease %s; the history (%s in %d files) stays where it is and ingest goes on",
+			l.ID, humanBytes(l.TotalBytes), len(l.Files))
+	} else {
+		logf(opts, "core: live copy under backup lease %s (%d files, %s); ingest goes on",
+			l.ID, len(l.Files), humanBytes(l.TotalBytes))
+	}
 
 	listed := make(map[string]bool, len(l.Files))
 	var copied int64
+	files := 0
 	lastCheck := time.Now()
 	for i, f := range l.Files {
+		if opts.CoreConfigOnly && !coreConfigPath(f.Path) {
+			listed[f.Path] = true // still a name the snapshot must not reuse
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return capture, err
 		}
@@ -285,11 +335,12 @@ func leaseCopy(ctx context.Context, e Env, tw *tar.Writer, cl *coreClient, l Lea
 		}
 		// The list order is what makes the copy consistent (every file but the
 		// WAL and the blobs, then the WAL, then the blobs): copy in that order.
-		n, err := addPrefix(ctx, tw, filepath.Join(e.CoreDir, filepath.FromSlash(f.Path)), "core/"+f.Path, f.Length)
+		n, err := addPrefix(ctx, tw, filepath.Join(e.CoreDir, filepath.FromSlash(f.Path)), prefix+"/"+f.Path, f.Length)
 		if err != nil {
 			return capture, err
 		}
 		copied += n
+		files++
 		listed[f.Path] = true
 		if opts.afterCoreFile != nil {
 			opts.afterCoreFile(i, len(l.Files), f.Path)
@@ -306,17 +357,61 @@ func leaseCopy(ctx context.Context, e Env, tw *tar.Writer, cl *coreClient, l Lea
 		return capture, err
 	}
 	for _, f := range snap.Files {
-		n, err := addWhole(ctx, tw, filepath.Join(e.CoreDir, filepath.FromSlash(f.Path)), "core/"+f.RestoreAs)
+		n, err := addWhole(ctx, tw, filepath.Join(e.CoreDir, filepath.FromSlash(f.Path)), prefix+"/"+f.RestoreAs)
 		if err != nil {
 			return capture, err
 		}
 		copied += n
+		files++
 	}
 	logf(opts, "core: catalog snapshot at sequence %d (catalog changes waited %d ms)", snap.CatalogSequence, snap.CatalogWaitMS)
+	mode := CoreLease
+	if opts.CoreConfigOnly {
+		mode = CoreConfig
+	}
 	return CoreCapture{
-		Mode: CoreLease, LeaseID: l.ID, CatalogSequence: snap.CatalogSequence,
-		Files: len(l.Files) + len(snap.Files), Bytes: copied,
+		Mode: mode, LeaseID: l.ID, CatalogSequence: snap.CatalogSequence,
+		Files: files, Bytes: copied,
 	}, nil
+}
+
+// configAtRest archives the configuration of a Core that is not running:
+// nothing writes the directory, so its files are copied as they are.
+func configAtRest(ctx context.Context, e Env, tw *tar.Writer, opts BackupOptions) (CoreCapture, error) {
+	logf(opts, "core: not running; copying its configuration, and leaving its history where it is")
+	files, copied := 0, int64(0)
+	err := filepath.WalkDir(e.CoreDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if p == e.CoreDir {
+			return nil
+		}
+		rel := filepath.ToSlash(mustRel(e.CoreDir, p))
+		if coldSkip(rel) || (d.IsDir() && !coreConfigPath(rel+"/")) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() || !coreConfigPath(rel) {
+			return nil // a link, a socket, or a directory that is walked into
+		}
+		n, err := addWhole(ctx, tw, p, coreConfigPrefix+"/"+rel)
+		if err != nil {
+			return err
+		}
+		files++
+		copied += n
+		return nil
+	})
+	if err != nil {
+		return CoreCapture{}, err
+	}
+	return CoreCapture{Mode: CoreConfig, WasStopped: true, CoreVersion: coreVersion(ctx, e), Files: files, Bytes: copied}, nil
 }
 
 func leaseEnded(state, reason string) error {

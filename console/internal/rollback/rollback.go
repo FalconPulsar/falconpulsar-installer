@@ -121,7 +121,23 @@ type Data struct {
 	CreatedAt string            `json:"created_at"`
 	Services  []string          `json:"services"`
 	Semantics map[string]string `json:"semantics,omitempty"`
+	// Scope is ScopeConfig when the archive leaves Core's history out. Empty
+	// (a point taken before there was a choice) is ScopeFull.
+	Scope string `json:"scope,omitempty"`
 }
+
+// What a point's data archive holds.
+const (
+	// ScopeConfig: the database, the services' own data and a copy of Core's
+	// configuration. Core's history is not in it, and a rollback leaves Core's
+	// data directory as it is.
+	ScopeConfig = "config"
+	// ScopeFull: Core's whole data directory too.
+	ScopeFull = "full"
+)
+
+// ConfigOnly reports whether the archive leaves Core's history out.
+func (d *Data) ConfigOnly() bool { return d != nil && d.Scope == ScopeConfig }
 
 // Point is a way back.
 type Point struct {
