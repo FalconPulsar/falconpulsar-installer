@@ -258,7 +258,7 @@ func (f *fake) update() {
 func capturedAndUpdated(t *testing.T) (*fake, world, *Point) {
 	t.Helper()
 	f, w := newFake(t)
-	p, err := w.capture(context.Background(), ApplyOptions{}, true)
+	p, err := w.capture(context.Background(), ApplyOptions{}, ScopeFull)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +281,7 @@ func index(events []string, want string) int {
 
 func TestCaptureKeepsImagesAndStackBeforeTheUpdate(t *testing.T) {
 	f, w := newFake(t)
-	p, err := w.capture(context.Background(), ApplyOptions{}, true)
+	p, err := w.capture(context.Background(), ApplyOptions{}, ScopeFull)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +322,7 @@ func TestFailedBackupLeavesNothingAndStopsTheUpdate(t *testing.T) {
 	w.backup = func(context.Context, databackup.Env, string, databackup.BackupOptions) (databackup.Manifest, error) {
 		return databackup.Manifest{}, errors.New("disk on fire")
 	}
-	if _, err := w.capture(context.Background(), ApplyOptions{}, true); err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+	if _, err := w.capture(context.Background(), ApplyOptions{}, ScopeFull); err == nil || !strings.Contains(err.Error(), "nothing was changed") {
 		t.Fatalf("err = %v", err)
 	}
 	for ref := range f.images {
@@ -341,7 +341,7 @@ func TestCoreNotCapturedStopsTheUpdate(t *testing.T) {
 		_ = os.WriteFile(out, []byte("partial"), 0o600)
 		return databackup.Manifest{}, &databackup.CoreNotCapturedError{Reason: "no backup key"}
 	}
-	_, err := w.capture(context.Background(), ApplyOptions{}, true)
+	_, err := w.capture(context.Background(), ApplyOptions{}, ScopeFull)
 	if err == nil || !strings.Contains(err.Error(), "no backup key") || !strings.Contains(err.Error(), "--no-backup") {
 		t.Fatalf("err = %v", err)
 	}
@@ -349,7 +349,7 @@ func TestCoreNotCapturedStopsTheUpdate(t *testing.T) {
 
 func TestSettleDropsAPointThatChangedNothing(t *testing.T) {
 	f, w := newFake(t)
-	older, err := w.capture(context.Background(), ApplyOptions{}, true)
+	older, err := w.capture(context.Background(), ApplyOptions{}, ScopeFull)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +357,7 @@ func TestSettleDropsAPointThatChangedNothing(t *testing.T) {
 	_ = older.save()
 	// A second capture in the same second would collide; the stamp is the clock.
 	w.now = func() time.Time { return time.Now().Add(time.Hour) }
-	p, err := w.capture(context.Background(), ApplyOptions{}, true)
+	p, err := w.capture(context.Background(), ApplyOptions{}, ScopeFull)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,9 +377,9 @@ func TestSettleDropsAPointThatChangedNothing(t *testing.T) {
 
 func TestSettleReplacesTheOlderPointOnlyWhenHealthy(t *testing.T) {
 	f, w := newFake(t)
-	older, _ := w.capture(context.Background(), ApplyOptions{}, true)
+	older, _ := w.capture(context.Background(), ApplyOptions{}, ScopeFull)
 	w.now = func() time.Time { return time.Now().Add(time.Hour) }
-	p, err := w.capture(context.Background(), ApplyOptions{}, true)
+	p, err := w.capture(context.Background(), ApplyOptions{}, ScopeFull)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +564,7 @@ func TestPreflightRefusesBeforeTouchingAnything(t *testing.T) {
 
 func TestNoArchiveNeedsAnExplicitChoice(t *testing.T) {
 	f, w := newFake(t)
-	p, err := w.capture(context.Background(), ApplyOptions{}, false)
+	p, err := w.capture(context.Background(), ApplyOptions{}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -602,7 +602,7 @@ func TestNoArchiveNeedsAnExplicitChoice(t *testing.T) {
 func TestAutoUpdateModeTurnsManualOrTheUpdateComesBack(t *testing.T) {
 	f, w := newFake(t)
 	f.write(envFile, "FP_DATA_DIR="+filepath.Join(f.home, "data")+"\nFP_UPDATE_MODE=auto\n")
-	p, err := w.capture(context.Background(), ApplyOptions{}, true)
+	p, err := w.capture(context.Background(), ApplyOptions{}, ScopeFull)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -680,7 +680,7 @@ func capturedAndUpdatedWithDB(t *testing.T) (*fake, world, *Point) {
 	f.withDB = true
 	f.images["reg/postgres:latest"] = imgA + "p"
 	f.containers["falconpulsar-postgres"] = imgA + "p"
-	p, err := w.capture(context.Background(), ApplyOptions{}, true)
+	p, err := w.capture(context.Background(), ApplyOptions{}, ScopeFull)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -855,5 +855,108 @@ func TestSettleWithNothingTakenIsQuiet(t *testing.T) {
 	_, w := newFake(t)
 	if err := w.settleArmed(context.Background(), "anything"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// ── A configuration-only point ──────────────────────────────────────────
+
+func TestAConfigPointAsksForCoresConfigurationAndNeverAStop(t *testing.T) {
+	_, w := newFake(t)
+	var got databackup.BackupOptions
+	w.backup = func(_ context.Context, _ databackup.Env, out string, o databackup.BackupOptions) (databackup.Manifest, error) {
+		got = o
+		return databackup.Manifest{Services: []string{"gateway", "config"}, CreatedAt: "then"}, os.WriteFile(out, []byte("archive"), 0o600)
+	}
+	p, err := w.capture(context.Background(), ApplyOptions{StopCore: true, ConfirmStop: func(string) bool { return true }}, ScopeConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.CoreConfigOnly || got.StopCore || got.ConfirmStop != nil {
+		t.Errorf("backup options = %+v: Core's history must stay out and Core must never be stopped", got)
+	}
+	if p.Data == nil || !p.Data.ConfigOnly() {
+		t.Fatalf("data = %+v, want a configuration-only archive", p.Data)
+	}
+	reread, err := loadPoint(p.Dir())
+	if err != nil || !reread.Data.ConfigOnly() {
+		t.Errorf("the scope did not survive the point file: %+v, %v", reread, err)
+	}
+}
+
+// A rollback puts back nothing of Core's, so a point without the copy of its
+// catalog is still a whole point, and the update goes on.
+func TestAConfigPointWithoutCoresCatalogIsStillTaken(t *testing.T) {
+	_, w := newFake(t)
+	var said strings.Builder
+	w.stderr = &said
+	w.backup = func(_ context.Context, _ databackup.Env, out string, _ databackup.BackupOptions) (databackup.Manifest, error) {
+		_ = os.WriteFile(out, []byte("archive"), 0o600)
+		return databackup.Manifest{Services: []string{"gateway", "config"}}, &databackup.CoreNotCapturedError{Reason: "no backup key"}
+	}
+	p, err := w.capture(context.Background(), ApplyOptions{}, ScopeConfig)
+	if err != nil {
+		t.Fatalf("the update was stopped: %v", err)
+	}
+	if p.Data == nil {
+		t.Fatal("the archive was dropped")
+	}
+	if _, err := os.Stat(p.Data.Archive); err != nil {
+		t.Errorf("the archive is gone: %v", err)
+	}
+	if !strings.Contains(said.String(), "no backup key") {
+		t.Errorf("the operator was not told: %q", said.String())
+	}
+}
+
+func TestAPointFromBeforeTheChoiceIsAFullOne(t *testing.T) {
+	if (&Data{}).ConfigOnly() || (*Data)(nil).ConfigOnly() {
+		t.Error("a point with no scope must read as full")
+	}
+	if scopeOf("images") != "" || scopeOf("off") != "" || scopeOf(ScopeConfig) != ScopeConfig || scopeOf(ScopeFull) != ScopeFull {
+		t.Error("scopeOf")
+	}
+}
+
+func TestRollbackToAConfigPointLeavesCoreAlone(t *testing.T) {
+	f, w := newFake(t)
+	w.backup = func(_ context.Context, _ databackup.Env, out string, _ databackup.BackupOptions) (databackup.Manifest, error) {
+		return databackup.Manifest{Services: []string{"gateway", "config"}}, os.WriteFile(out, []byte("archive"), 0o600)
+	}
+	w.inspect = func(string) (databackup.ArchiveInfo, error) {
+		return databackup.ArchiveInfo{
+			Manifest: databackup.Manifest{
+				Services: []string{"gateway", "config"}, CreatedAt: "then",
+				Core: &databackup.CoreCapture{Mode: databackup.CoreConfig},
+			},
+			ServiceBytes: map[string]int64{"gateway": 1, "core-config": 1},
+		}, nil
+	}
+	var only []string
+	w.restore = func(_ context.Context, _ databackup.Env, _ string, o databackup.RestoreOptions) ([]string, error) {
+		only = o.Only
+		return nil, nil
+	}
+	w.markCore = func(databackup.Env) (string, error) {
+		t.Error("Core was marked for a check of restored data: nothing of Core's is restored")
+		return "", nil
+	}
+	var said strings.Builder
+	w.stdout = &said
+	if _, err := w.capture(context.Background(), ApplyOptions{}, ScopeConfig); err != nil {
+		t.Fatal(err)
+	}
+	f.update()
+	if err := w.returnTo(context.Background(), ReturnOptions{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range only {
+		if s == "core" {
+			t.Errorf("the restore was asked for core: %v", only)
+		}
+	}
+	for _, want := range []string{"Core's data directory is not touched", "Core's data directory was left as it is"} {
+		if !strings.Contains(said.String(), want) {
+			t.Errorf("the operator was not told %q:\n%s", want, said.String())
+		}
 	}
 }

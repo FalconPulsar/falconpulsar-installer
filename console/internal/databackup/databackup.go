@@ -335,6 +335,11 @@ func parseDotEnv(path string) map[string]string {
 type BackupOptions struct {
 	// SkipCore leaves Core's data directory out (--skip-core).
 	SkipCore bool
+	// CoreConfigOnly copies Core's configuration (its catalog and the small
+	// files beside it) and leaves its history out: what an update's rollback
+	// point keeps. The copy is archived apart from "core" and no restore places
+	// it (configOnlyNote). Core is never stopped for it.
+	CoreConfigOnly bool
 	// StopCore is the operator's consent (--stop-core) to stop Core for a
 	// cold copy when it cannot make a consistent live one.
 	StopCore bool
@@ -441,7 +446,7 @@ func Backup(ctx context.Context, e Env, outPath string, opts BackupOptions) (man
 	case core.Captured():
 		man.Services = append(man.Services, "core")
 		man.Semantics["core"] = core.Semantics()
-	case core.Mode == CoreNotCaptured:
+	case core.Mode == CoreNotCaptured, core.Mode == CoreConfig:
 		man.Semantics["core"] = core.Semantics()
 	}
 

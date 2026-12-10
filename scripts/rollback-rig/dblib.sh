@@ -71,6 +71,7 @@ FP_PG_VIEWER_PASSWORD=$(openssl rand -hex 24)
 FP_COOKIE_SECURE=false
 FP_GATEWAY_WORKERS=1
 FP_UPDATE_MODE=manual
+FP_UPDATE_ROLLBACK=full
 EOF
     chmod 600 "$H/.env"
     chown -R fp:fp "$H"

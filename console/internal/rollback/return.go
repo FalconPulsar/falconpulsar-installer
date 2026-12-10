@@ -293,6 +293,8 @@ func (w world) returnTo(ctx context.Context, o ReturnOptions) error {
 	}
 	if o.SoftwareOnly {
 		fmt.Fprintln(w.stdout, "The data was left as the newer software left it. Nothing has checked that the older software reads it correctly.")
+	} else if c := info.Manifest.Core; archive != "" && c != nil && c.Mode == databackup.CoreConfig {
+		fmt.Fprintln(w.stdout, "Core's data directory was left as it is: the point holds no history, and nothing was put back into it.")
 	}
 	w.printAsides(asides, j.Aside)
 	fmt.Fprintln(w.stdout, "fp update still sees the newer version as an update. fp update --apply goes forward again and takes a new point.")
@@ -498,7 +500,10 @@ func (w world) printPlan(ctx context.Context, p *Point, archive string, info dat
 	default:
 		fmt.Fprintf(w.stdout, "Data goes back to the archive of %s:\n  %s\n", info.Manifest.CreatedAt, archive)
 		fmt.Fprintf(w.stdout, "  Holds: %s\n", strings.Join(info.Manifest.Services, ", "))
-		if info.Manifest.Core != nil && !info.Manifest.Core.Captured() {
+		if c := info.Manifest.Core; c != nil && c.Mode == databackup.CoreConfig {
+			fmt.Fprintln(w.stdout, "  Core's data directory is not touched: its series, its settings and its history stay as they are now.")
+			fmt.Fprintln(w.stdout, "  If this update replaced Core, the older Core starts on the data as the newer Core left it.")
+		} else if info.Manifest.Core != nil && !info.Manifest.Core.Captured() {
 			fmt.Fprintf(w.stdout, "  ⚠ It does not hold Core's data (%s): Core's directory stays as the newer software left it.\n", info.Manifest.Core.Reason)
 		}
 		fmt.Fprintln(w.stdout, "  What was written after that moment (points, conversations, settings) leaves the running stack.")

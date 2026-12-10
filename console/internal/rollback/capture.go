@@ -25,6 +25,9 @@ type ApplyOptions struct {
 	FPVersion string
 	// NoBackup keeps the images and stack files but makes no data archive.
 	NoBackup bool
+	// WithHistory puts Core's whole data directory in the archive
+	// (--with-history), as FP_UPDATE_ROLLBACK=full does.
+	WithHistory bool
 	// BackupDir holds the archive when the point's own disk cannot.
 	BackupDir string
 	// StopCore lets a Core without the backup lease be stopped for a cold copy.
@@ -38,17 +41,47 @@ type ApplyOptions struct {
 	Stderr      io.Writer
 }
 
-// ModeFromEnv reads FP_UPDATE_ROLLBACK: "full" (the default) keeps images,
-// stack files and a data archive, "images" leaves the archive out, and "off"
-// keeps nothing, the way updates behaved before there was a way back.
+// ModeFromEnv reads FP_UPDATE_ROLLBACK. "config" (the default) keeps images,
+// stack files and an archive of the configuration: the database, the services'
+// own data and a copy of Core's catalog. Core's history is left where it is, so
+// the point takes the same time and room however much history a plant has.
+// "full" puts Core's whole data directory in the archive too, "images" leaves
+// the archive out, and "off" keeps nothing.
 func ModeFromEnv() string {
 	switch v := strings.ToLower(strings.TrimSpace(actions.EnvValue("FP_UPDATE_ROLLBACK"))); v {
-	case "images", "off":
+	case "full", "images", "off":
 		return v
 	default:
-		return "full"
+		return ScopeConfig
 	}
 }
+
+// mode is ModeFromEnv with this run's flags applied.
+func (o ApplyOptions) mode() string {
+	m := ModeFromEnv()
+	switch {
+	case m == "off":
+	case o.NoBackup:
+		m = "images"
+	case o.WithHistory:
+		m = ScopeFull
+	}
+	return m
+}
+
+// scopeOf is the archive a mode asks for: "" for none.
+func scopeOf(mode string) string {
+	if mode == ScopeConfig || mode == ScopeFull {
+		return mode
+	}
+	return ""
+}
+
+// coreNotice is said before an update that replaces Core while the point
+// leaves Core's history out.
+const coreNotice = "This update replaces Core, and the rollback point leaves Core's history out. " +
+	"A rollback would run the older Core on the data as the newer Core left it. " +
+	"fp update --apply --with-history (or FP_UPDATE_ROLLBACK=full) keeps the history in the point too."
 
 // Apply is `fp update --apply`: it takes a point, updates, and settles the point
 // by what actually happened.
@@ -57,10 +90,7 @@ func Apply(ctx context.Context, o ApplyOptions) error {
 	if j, _ := readGuard(w.home); j != nil {
 		return fmt.Errorf("a rollback to point %s did not finish: run fp rollback to finish it before updating", j.Stamp)
 	}
-	mode := ModeFromEnv()
-	if o.NoBackup && mode == "full" {
-		mode = "images"
-	}
+	mode := o.mode()
 	if mode == "off" {
 		fmt.Fprintln(o.Stdout, "FP_UPDATE_ROLLBACK=off: this update keeps no way back.")
 		return actions.ApplyUpdates(ctx, o.Stdout, o.Stderr)
@@ -83,7 +113,14 @@ func Apply(ctx context.Context, o ApplyOptions) error {
 		return actions.ApplyUpdates(ctx, o.Stdout, o.Stderr)
 	}
 
-	p, err := w.capture(ctx, o, mode == "full")
+	if mode == ScopeConfig {
+		for _, c := range check.Components {
+			if c.UpdateAvailable && strings.EqualFold(c.Name, "Core") {
+				fmt.Fprintln(o.Stdout, coreNotice)
+			}
+		}
+	}
+	p, err := w.capture(ctx, o, scopeOf(mode))
 	if err != nil {
 		return err
 	}
@@ -107,20 +144,17 @@ func (w world) take(ctx context.Context, o ApplyOptions, bestEffort bool) error 
 	if j, _ := readGuard(w.home); j != nil {
 		return fmt.Errorf("a rollback to point %s did not finish: run fp rollback to finish it before upgrading", j.Stamp)
 	}
-	mode := ModeFromEnv()
-	if o.NoBackup && mode == "full" {
-		mode = "images"
-	}
+	mode := o.mode()
 	if mode == "off" {
 		fmt.Fprintln(w.stdout, "FP_UPDATE_ROLLBACK=off: this upgrade keeps no way back.")
 		return nil
 	}
-	_, err := w.capture(ctx, o, mode == "full")
-	if err != nil && mode == "full" && bestEffort {
+	_, err := w.capture(ctx, o, scopeOf(mode))
+	if err != nil && scopeOf(mode) != "" && bestEffort {
 		fmt.Fprintf(w.stderr, "⚠ %v\n", err)
 		fmt.Fprintln(w.stderr, "⚠ Taking the rollback point without the data: this upgrade can be undone for the software, not the data.")
 		o.NoBackup = true
-		_, err = w.capture(ctx, o, false)
+		_, err = w.capture(ctx, o, "")
 	}
 	return err
 }
@@ -161,7 +195,11 @@ func (w world) settleArmed(ctx context.Context, failure string) error {
 
 // capture takes a point: on any failure nothing is left behind and the stack has
 // not been touched.
-func (w world) capture(ctx context.Context, o ApplyOptions, withData bool) (_ *Point, err error) {
+//
+// scope is what the data archive holds (ScopeConfig, ScopeFull), or "" for no
+// archive.
+func (w world) capture(ctx context.Context, o ApplyOptions, scope string) (_ *Point, err error) {
+	withData := scope != ""
 	// A point an earlier update was killed in the middle of taking.
 	if earlier, _ := w.points(); len(earlier) > 0 {
 		for _, old := range earlier {
@@ -225,7 +263,7 @@ func (w world) capture(ctx context.Context, o ApplyOptions, withData bool) (_ *P
 		if _, err := os.Stat(probe); err != nil {
 			probe = w.home
 		}
-		if err := w.checkArchiveRoom(probe); err != nil {
+		if err := w.checkArchiveRoom(probe, scope); err != nil {
 			return nil, err
 		}
 	}
@@ -258,7 +296,7 @@ func (w world) capture(ctx context.Context, o ApplyOptions, withData bool) (_ *P
 	fmt.Fprintf(w.stdout, "Rollback point %s: kept the running images as :%s%s and the stack files.\n", p.Stamp, TagPrefix, p.Stamp)
 
 	if withData {
-		if err := w.captureData(ctx, p, archive, o); err != nil {
+		if err := w.captureData(ctx, p, archive, scope, o); err != nil {
 			return nil, err
 		}
 	} else {
@@ -275,7 +313,8 @@ func (w world) capture(ctx context.Context, o ApplyOptions, withData bool) (_ *P
 	return p, nil
 }
 
-func (w world) captureData(ctx context.Context, p *Point, archive string, o ApplyOptions) error {
+func (w world) captureData(ctx context.Context, p *Point, archive, scope string, o ApplyOptions) error {
+	configOnly := scope == ScopeConfig
 	env := w.loadEnv(w.home)
 	if o.PrepareBackup != nil {
 		o.PrepareBackup(ctx, &env)
@@ -283,12 +322,24 @@ func (w world) captureData(ctx context.Context, p *Point, archive string, o Appl
 	if err := os.MkdirAll(filepath.Dir(archive), 0o700); err != nil {
 		return err
 	}
-	fmt.Fprintf(w.stdout, "Backing up the data to %s, so an update can be undone with it …\n", archive)
+	bo := databackup.BackupOptions{StopCore: o.StopCore, ConfirmStop: o.ConfirmStop, Log: w.stderr}
+	if configOnly {
+		// Core is never stopped for a copy that nothing puts back.
+		bo = databackup.BackupOptions{CoreConfigOnly: true, Log: w.stderr}
+		fmt.Fprintf(w.stdout, "Backing up the configuration to %s, so an update can be undone with it. Core's history stays where it is …\n", archive)
+	} else {
+		fmt.Fprintf(w.stdout, "Backing up the data to %s, so an update can be undone with it …\n", archive)
+	}
 	start := w.now()
-	man, err := w.backup(ctx, env, archive, databackup.BackupOptions{
-		StopCore: o.StopCore, ConfirmStop: o.ConfirmStop, Log: w.stderr,
-	})
+	man, err := w.backup(ctx, env, archive, bo)
 	var notCaptured *databackup.CoreNotCapturedError
+	if configOnly && errors.As(err, &notCaptured) {
+		// Everything a rollback puts back is in the archive. The copy of
+		// Core's catalog is for a recovery by hand, and an update does not
+		// wait on it.
+		fmt.Fprintf(w.stderr, "⚠ The point holds no copy of Core's catalog (%s). A rollback does not need it.\n", notCaptured.Reason)
+		err = nil
+	}
 	if errors.As(err, &notCaptured) {
 		_ = os.Remove(archive)
 		return fmt.Errorf("the update did not start, and nothing was changed: Core's data could not be backed up (%s). "+
@@ -306,7 +357,7 @@ func (w world) captureData(ctx context.Context, p *Point, archive string, o Appl
 	}
 	p.Data = &Data{
 		Archive: archive, Bytes: st.Size(), CreatedAt: man.CreatedAt,
-		Services: man.Services, Semantics: man.Semantics,
+		Services: man.Services, Semantics: man.Semantics, Scope: scope,
 	}
 	fmt.Fprintf(w.stdout, "Backup done: %s in %s.\n", HumanBytes(st.Size()), w.now().Sub(start).Round(time.Second))
 	return nil
@@ -394,10 +445,16 @@ func (w world) imageFacts(ctx context.Context, id string) (version string, diges
 
 // checkArchiveRoom refuses a backup that cannot fit. Core's files are already
 // compressed, so the archive is taken to be as large as the data.
-func (w world) checkArchiveRoom(dir string) error {
+//
+// A configuration-only archive holds Core's meta/ and none of its history.
+func (w world) checkArchiveRoom(dir, scope string) error {
 	env := w.loadEnv(w.home)
+	core := env.CoreDir
+	if scope == ScopeConfig {
+		core = filepath.Join(env.CoreDir, "meta")
+	}
 	var need int64
-	for _, root := range []string{env.CoreDir, env.GatewayDir, env.EngineDir, env.CopilotDir} {
+	for _, root := range []string{core, env.GatewayDir, env.EngineDir, env.CopilotDir} {
 		need += treeBytes(root)
 	}
 	free, err := w.free(dir)
@@ -521,11 +578,18 @@ func (w world) printKept(p *Point) {
 	fmt.Fprintf(w.stdout, "\nThe way back from this update: fp rollback (point %s).\n", p.Stamp)
 	fmt.Fprintf(w.stdout, "  It keeps up to %s of images", HumanBytes(p.ImageBytes()))
 	if p.Data != nil {
-		fmt.Fprintf(w.stdout, " and a %s data archive", HumanBytes(p.Data.Bytes))
+		what := "data"
+		if p.Data.ConfigOnly() {
+			what = "configuration"
+		}
+		fmt.Fprintf(w.stdout, " and a %s %s archive", HumanBytes(p.Data.Bytes), what)
 	}
 	fmt.Fprintln(w.stdout, " until the next update replaces it.")
 	if p.Data == nil {
 		fmt.Fprintf(w.stdout, "  No data archive: %s.\n", p.NoDataWhy)
+	}
+	if p.Data.ConfigOnly() {
+		fmt.Fprintln(w.stdout, "  Core's history is not in it: a rollback leaves Core's data directory as it is.")
 	}
 	fmt.Fprintln(w.stdout, "  fp rollback --forget gives that disk space back and gives up the way back.")
 }

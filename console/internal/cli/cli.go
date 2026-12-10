@@ -916,7 +916,7 @@ func reportCoreOpenState(ctx context.Context, coreURL string, unattended bool) {
 func cmdUpdate() *cobra.Command {
 	var asJSON bool
 	var apply bool
-	var noBackup, stopCore bool
+	var noBackup, stopCore, withHistory bool
 	var backupDir string
 
 	c := &cobra.Command{
@@ -935,15 +935,20 @@ func cmdUpdate() *cobra.Command {
 			"\n" +
 			"Before it changes anything, --apply takes a rollback point: it keeps\n" +
 			"the running images under a local tag, copies the stack files, and backs\n" +
-			"up the data. fp rollback returns to that point. One point is kept, and\n" +
-			"the next update that changes something replaces it. FP_UPDATE_ROLLBACK\n" +
-			"in .env sets the default: full, images (no data archive) or off.",
+			"up the configuration: the database, the services' own data and a copy\n" +
+			"of Core's catalog. Core's history is left where it is, so the point\n" +
+			"takes the same time however much history there is, and a rollback\n" +
+			"leaves Core's data directory as it is. fp rollback returns to that\n" +
+			"point. One point is kept, and the next update that changes something\n" +
+			"replaces it. FP_UPDATE_ROLLBACK in .env sets the default: config, full\n" +
+			"(Core's history too, as --with-history), images (no archive) or off.\n" +
+			"fp backup is the full backup, whenever you want one.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if apply {
 				ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 				defer stop()
 				o := rollback.ApplyOptions{
-					FPVersion: Version, NoBackup: noBackup, BackupDir: backupDir, StopCore: stopCore,
+					FPVersion: Version, NoBackup: noBackup, WithHistory: withHistory, BackupDir: backupDir, StopCore: stopCore,
 					Stdout: os.Stdout, Stderr: os.Stderr,
 				}
 				if stdinIsTerminal() {
@@ -1040,9 +1045,10 @@ func cmdUpdate() *cobra.Command {
 	}
 	c.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON (used by tray apps)")
 	c.Flags().BoolVar(&apply, "apply", false, "Pull updated images and recreate containers")
-	c.Flags().BoolVar(&noBackup, "no-backup", false, "with --apply: keep the images and stack files but make no data backup, so a rollback cannot return the data")
-	c.Flags().StringVar(&backupDir, "backup-dir", "", "with --apply: write the data backup to this directory instead of the stack directory")
-	c.Flags().BoolVar(&stopCore, "stop-core", false, "with --apply: if Core cannot be copied live, stop it briefly for a cold copy")
+	c.Flags().BoolVar(&noBackup, "no-backup", false, "with --apply: keep the images and stack files but make no archive, so a rollback cannot return the configuration or the data")
+	c.Flags().BoolVar(&withHistory, "with-history", false, "with --apply: put Core's whole data directory in the archive too, so a rollback returns Core's history; it takes as long, and as much room, as the history is large")
+	c.Flags().StringVar(&backupDir, "backup-dir", "", "with --apply: write the archive to this directory instead of the stack directory")
+	c.Flags().BoolVar(&stopCore, "stop-core", false, "with --apply --with-history: if Core cannot be copied live, stop it briefly for a cold copy")
 
 	c.AddCommand(cmdUpdateMode())
 	return c
