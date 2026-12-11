@@ -10,6 +10,30 @@ if [ ! -d "$root" ] || [ ! -r "$root" ]; then
   exit 2
 fi
 [ -d "$root/fractal" ] || exit 0
+
+# The quick pass. The loop below starts nine programs for every partition, and
+# an installation has one partition per series and period: tens of thousands
+# take half a minute, a large history many minutes, in silence. Here every
+# header goes through three programs in all: head writes the first 256 bytes of
+# each file, od prints them one file a line, awk checks the same three things.
+# It answers only "all are sound". On any doubt (a short file, a header that
+# does not pass, a count that does not match because Core made a partition
+# meanwhile) the loop below runs as before and gives the exact refusal.
+count=$(find "$root/fractal" -type f -name '*.fpf' | wc -l | tr -d ' ')
+[ "$count" -gt 0 ] || exit 0
+echo "Reading the headers of $count history files ..." >&2
+if [ -z "$(find "$root/fractal" -type f -name '*.fpf' -size -256c | head -n 1)" ] &&
+   find "$root/fractal" -type f -name '*.fpf' -exec head -q -c 256 {} + 2>/dev/null |
+     od -An -v -tx1 -w256 |
+     awk -v want="$count" '
+       NF != 256 { bad = 1 }
+       ($1 $2 $3 $4 $5 $6 $7 $8) != "465046494c453031" { bad = 1 }
+       ($49 $50 $51 $52 $53 $54 $55 $56) != "0000000000000000" && ($249 $250 $251 $252) != "574c5331" { bad = 1 }
+       END { exit (bad || NR != want) ? 1 : 0 }'
+then
+  exit 0
+fi
+echo "Checking the history files one by one ..." >&2
 find "$root/fractal" -type f -name '*.fpf' -exec sh -c '
   for partition do
     size=$(head -c 256 "$partition" | wc -c)
