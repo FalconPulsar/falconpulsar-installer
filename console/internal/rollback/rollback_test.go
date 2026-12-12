@@ -960,3 +960,30 @@ func TestRollbackToAConfigPointLeavesCoreAlone(t *testing.T) {
 		}
 	}
 }
+
+func TestSettleSaysWhenAFailedUpdateChangedNoService(t *testing.T) {
+	f, w := newFake(t)
+	p, err := w.capture(context.Background(), ApplyOptions{}, ScopeFull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errOut bytes.Buffer
+	w.stderr = &errOut
+	// fp wrote a setting to .env, then the download was refused.
+	f.write(envFile, "FP_DATA_DIR="+filepath.Join(f.home, "data")+"\nFP_SECRET=old\nFP_BACKUP_KEY=x\n")
+	if err := w.settle(context.Background(), p, errors.New("the images could not be downloaded: 429 Too Many Requests")); err == nil {
+		t.Fatal("a failed update settled as a success")
+	}
+	got := errOut.String()
+	if !strings.Contains(got, "failed before any service changed") || strings.Contains(got, "way back is ready") {
+		t.Errorf("got:\n%s", got)
+	}
+
+	// Once a service's image changed, the way back is what to say.
+	errOut.Reset()
+	f.update()
+	_ = w.settle(context.Background(), p, errors.New("up failed"))
+	if !strings.Contains(errOut.String(), "Its way back is ready") {
+		t.Errorf("got:\n%s", errOut.String())
+	}
+}

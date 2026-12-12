@@ -536,7 +536,14 @@ func (w world) settle(ctx context.Context, p *Point, updateErr error) error {
 		if err := w.savePoint(p); err != nil {
 			fmt.Fprintf(w.stderr, "⚠ %v\n", err)
 		}
-		fmt.Fprintf(w.stderr, "\nThe update failed. Its way back is ready: fp rollback (point %s).\n", p.Stamp)
+		if w.servicesChanged(ctx, p) {
+			fmt.Fprintf(w.stderr, "\nThe update failed. Its way back is ready: fp rollback (point %s).\n", p.Stamp)
+		} else {
+			// Only the stack's files changed (a setting fp adds to .env, say):
+			// the services were not touched, so there is nothing to roll back
+			// from but those files.
+			fmt.Fprintf(w.stderr, "\nThe update failed before any service changed: they still run what they ran. Point %s keeps the stack's files as they were; fp rollback puts them back if needed.\n", p.Stamp)
+		}
 		return updateErr
 	}
 
@@ -561,17 +568,26 @@ func (w world) settle(ctx context.Context, p *Point, updateErr error) error {
 
 // anythingChanged compares the service images and stack files with the point.
 func (w world) anythingChanged(ctx context.Context, p *Point) bool {
+	if w.servicesChanged(ctx, p) {
+		return true
+	}
+	for _, f := range p.Stack {
+		sum, err := fileSHA256(filepath.Join(w.home, f.Name))
+		if err != nil || sum != f.SHA256 {
+			return true
+		}
+	}
+	return false
+}
+
+// servicesChanged reports whether a service's container or its image changed
+// since the point was taken.
+func (w world) servicesChanged(ctx context.Context, p *Point) bool {
 	for _, s := range p.Services {
 		if id := w.imageOf(ctx, s.Container, s.Ref); id != s.ImageID {
 			return true
 		}
 		if id := w.refImage(ctx, s.Ref); id != s.ImageID {
-			return true
-		}
-	}
-	for _, f := range p.Stack {
-		sum, err := fileSHA256(filepath.Join(w.home, f.Name))
-		if err != nil || sum != f.SHA256 {
 			return true
 		}
 	}

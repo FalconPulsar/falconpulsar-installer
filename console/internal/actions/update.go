@@ -711,8 +711,11 @@ func ApplyUpdates(ctx context.Context, stdout, stderr io.Writer) error {
 	}
 
 	fmt.Fprintln(stdout, "Pulling latest images…")
-	if err := composeRun(ctx, stdout, stderr, "pull"); err != nil {
-		return fmt.Errorf("docker compose pull failed: %w", err)
+	// Docker's output still streams; its end is kept so a refusal can be
+	// explained in plain words (pullerr.go).
+	pullErrs := &pullTail{w: stderr}
+	if err := composeRun(ctx, stdout, pullErrs, "pull"); err != nil {
+		return explainPullFailure(stderr, string(pullErrs.buf), err)
 	}
 	// Before a service is changed: a second attempt at the move stops here.
 	if err := move.checkSecondAttempt(ctx, stdout, stderr); err != nil {
