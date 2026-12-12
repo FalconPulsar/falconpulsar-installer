@@ -136,8 +136,16 @@ func CheckImageRequirements(ctx context.Context) []UnmetRequirement {
 		tag = "latest"
 	}
 	var unmet []UnmetRequirement
+	hub := &hubProbe{}
 	for _, spec := range componentsForCheck() {
 		ref := componentImageRef(registry, tag, spec.imageBaseName)
+		// The image this component already runs needs nothing new, and
+		// reading it would spend downloads (hubdigest.go).
+		if local, err := localManifestDigest(ctx, spec.containerName, ref); err == nil && local != "" {
+			if remote, _ := hub.digest(ctx, ref); remote == local {
+				continue
+			}
+		}
 		if missing := missingRequirements(remoteRequirements(ctx, ref)); len(missing) > 0 {
 			unmet = append(unmet, UnmetRequirement{Component: spec.displayName, ImageRef: ref, Missing: missing})
 		}

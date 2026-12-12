@@ -4,6 +4,7 @@
 package actions
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
@@ -47,6 +48,56 @@ func RegistryAdvice(kind string) string {
 	default:
 		return "The registry answered with a status fp has no name for; it is at the end of the error above. A proxy or firewall between this machine and the registry is a common cause."
 	}
+}
+
+// Advice is what to do about a failed check, and the line to type for it
+// (empty when there is none).
+type Advice struct {
+	Text    string
+	Command string
+}
+
+// Stand-in, so tests decide who runs fp and who the stack belongs to.
+var adviceRunner = func() (Runner, bool) { return CurrentRunner(HomeDir()) }
+
+// Advice says what to do about one kind of failure of this check. A limit is
+// a question of who asked: a sign-in belongs to one account on this machine,
+// so the account fp runs as is named, and whether it is signed in.
+func (r UpdateCheckResult) Advice(kind string) Advice {
+	if kind != "rate_limited" {
+		return Advice{Text: RegistryAdvice(kind)}
+	}
+	host := pullRegistryHost("")
+	name := registryName(host)
+	who := pullUser()
+	if who == "" {
+		who = "the user running fp"
+	}
+	if pullSignedIn(host) {
+		return Advice{Text: fmt.Sprintf("fp asked as %s, which is signed in to %s, so that account's allowance is used up too. Wait about an hour and retry.", who, name)}
+	}
+	text := fmt.Sprintf("fp asked as %s, which is not signed in to %s on this machine, so the request counts against the network address, with every other machine behind it. ", who, name)
+	if run, ok := adviceRunner(); ok && run.Mismatch() && run.OwnerUID != 0 {
+		return Advice{
+			Text:    text + fmt.Sprintf("This stack belongs to the %s account. Run fp as that account, whose sign-in is its own:", run.Owner),
+			Command: run.AsOwner("update"),
+		}
+	}
+	return Advice{
+		Text:    text + "Wait about an hour and retry, or sign that account in:",
+		Command: loginCommand(who, host),
+	}
+}
+
+// WrapCommand breaks a command at spaces into lines of at most width, each
+// but the last ending in a backslash, so that what is copied from a narrow
+// panel is still one command.
+func WrapCommand(cmd string, width int) []string {
+	lines := WrapText(cmd, width-2)
+	for i := 0; i < len(lines)-1; i++ {
+		lines[i] += ` \`
+	}
+	return lines
 }
 
 // FirstError returns the first failed component's kind and raw error, or two

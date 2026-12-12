@@ -1005,8 +1005,15 @@ func updateCheckText(res actions.UpdateCheckResult) string {
 			}
 		}
 		for _, kind := range res.ErrorKinds() {
-			for _, line := range actions.WrapText(actions.RegistryAdvice(kind), updateModalText) {
-				fmt.Fprintln(&b, line)
+			advice := res.Advice(kind)
+			for _, line := range actions.WrapText(advice.Text, updateModalText) {
+				fmt.Fprintln(&b, tview.Escape(line))
+			}
+			if advice.Command != "" {
+				fmt.Fprintln(&b)
+				for _, line := range actions.WrapCommand(advice.Command, updateModalText-2) {
+					fmt.Fprintf(&b, "  %s\n", tview.Escape(line))
+				}
 			}
 		}
 		fmt.Fprintln(&b)

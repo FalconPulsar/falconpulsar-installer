@@ -1035,7 +1035,11 @@ func cmdUpdate() *cobra.Command {
 					}
 				}
 				for _, kind := range res.ErrorKinds() {
-					fmt.Println(actions.RegistryAdvice(kind))
+					advice := res.Advice(kind)
+					fmt.Println(advice.Text)
+					if advice.Command != "" {
+						fmt.Printf("\n  %s\n\n", advice.Command)
+					}
 				}
 				os.Exit(2)
 			case res.InstallerTooOld:

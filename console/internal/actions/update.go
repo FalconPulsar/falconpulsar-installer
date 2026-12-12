@@ -256,6 +256,7 @@ func CheckImageUpdates(ctx context.Context) UpdateCheckResult {
 		Tag:      tag,
 	}
 
+	hub := &hubProbe{}
 	for _, spec := range componentsForCheck() {
 		row := ComponentUpdateStatus{Name: spec.displayName}
 		ref := componentImageRef(registry, tag, spec.imageBaseName)
@@ -268,7 +269,7 @@ func CheckImageUpdates(ctx context.Context) UpdateCheckResult {
 			row.LocalDigest = local
 		}
 		// Remote digest: the same ref's manifest, resolved to our host arch.
-		remote, kind, raw := remoteManifestDigest(ctx, ref)
+		remote, kind, raw := remoteManifestDigest(ctx, hub, ref)
 		if kind != "" {
 			row.ErrorKind = kind
 			row.Error = raw
@@ -537,6 +538,10 @@ func repoDigestFor(ctx context.Context, imageRefOrSHA, expectedRepo string) stri
 //   - It works with the operator's existing Docker auth state
 //     (~/.docker/config.json), no need to reimplement registry HTTP.
 //
+// Docker Hub is asked first with a request it does not count (hubdigest.go);
+// Docker is asked when that gave no answer, or when the address is limited
+// and the user running fp is signed in, whose allowance is another one.
+//
 // On failure returns ("", kind, raw-error). `kind` is one of:
 //   - "rate_limited" — 429, the registry is limiting this address
 //   - "auth"        — 401/403 from registry
@@ -544,7 +549,14 @@ func repoDigestFor(ctx context.Context, imageRefOrSHA, expectedRepo string) stri
 //   - "not_found"   — 404, image or tag missing
 //   - "tls"         — certificate / TLS handshake failure
 //   - "other"       — anything else
-func remoteManifestDigest(ctx context.Context, ref string) (digest, kind, raw string) {
+func remoteManifestDigest(ctx context.Context, hub *hubProbe, ref string) (digest, kind, raw string) {
+	d, limited := hub.digest(ctx, ref)
+	if d != "" {
+		return d, "", ""
+	}
+	if limited && !pullSignedIn("docker.io") {
+		return "", "rate_limited", "Docker Hub answered for " + ref + ": 429 Too Many Requests"
+	}
 	cmd := dockerCmd(ctx, "buildx", "imagetools", "inspect",
 		"--format", "{{.Manifest.Digest}}", ref)
 	output, err := cmd.CombinedOutput()
@@ -553,7 +565,7 @@ func remoteManifestDigest(ctx context.Context, ref string) (digest, kind, raw st
 	}
 	// imagetools prints either a bare digest line (success) or a multi-line
 	// error blob (failure already handled above). Trim and return.
-	d := strings.TrimSpace(string(output))
+	d = strings.TrimSpace(string(output))
 	if !strings.HasPrefix(d, "sha256:") {
 		return "", "other",
 			fmt.Sprintf("unexpected output from imagetools inspect: %q", d)
