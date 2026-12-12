@@ -4,6 +4,8 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -50,6 +52,10 @@ func TestDetailsTextListsEveryService(t *testing.T) {
 // status and the remedy must be on screen.
 func TestUpdateCheckTextShowsTheWholeRegistryError(t *testing.T) {
 	t.Setenv("FP_HOME", t.TempDir())
+	// The remedy depends on whether this account is signed in to Docker Hub,
+	// so the test says so itself: a CI machine may come signed in.
+	docker := t.TempDir()
+	t.Setenv("DOCKER_CONFIG", docker)
 	res := actions.UpdateCheckResult{Registry: "falconpulsar", Tag: "latest", AnyError: true}
 	for _, n := range []string{"core", "ui", "ai-gateway", "ai-engine", "copilot", "mcp", "postgres"} {
 		res.Components = append(res.Components, actions.ComponentUpdateStatus{
@@ -68,6 +74,16 @@ func TestUpdateCheckTextShowsTheWholeRegistryError(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("update panel lacks %q:\n%s", want, text)
 		}
+	}
+
+	// Signed in, another sign-in is no remedy.
+	if err := os.WriteFile(filepath.Join(docker, "config.json"),
+		[]byte(`{"auths":{"https://index.docker.io/v1/":{"auth":"dGVzdDp0ZXN0"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signedIn := visible(updateCheckText(res))
+	if !strings.Contains(signedIn, "is signed in to Docker Hub") || strings.Contains(signedIn, "docker login") {
+		t.Errorf("update panel for a signed-in account:\n%s", signedIn)
 	}
 
 	// The same for a healthy check that found a newer fp: the installed
