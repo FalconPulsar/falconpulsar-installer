@@ -213,6 +213,27 @@ enum InstallRunner {
                     return
                 }
             }
+            // A stack from before the database service: its records move into
+            // the database once, with a backup before and a longer wait after.
+            // install.sh does that (fp_try_upgrade_fastpath), and it needs no
+            // admin login for a stack that has its service token.
+            let hasDatabase = composeText.contains("FP_PG_GATEWAY_PASSWORD")
+                && envText.split(separator: "\n")
+                    .contains { $0.hasPrefix("FP_PG_GATEWAY_PASSWORD=") && $0.count > "FP_PG_GATEWAY_PASSWORD=".count }
+            let recordsToMove = ["ai-gateway-data/conversations.db", "ai-gateway-data/ai_config.db",
+                                 "ai-engine-data/db/fp-agentics.db", "copilot-data/command-center.db"]
+                .contains { FileManager.default.fileExists(atPath: "\(stackHome)/\($0)") }
+            if upgradeFastPath && (!hasDatabase || recordsToMove) {
+                log("[info] This stack's records move into the database — running the installer script for it")
+                upgradeFastPath = false
+                if findInstallScript() == nil {
+                    updateStep(0, .failed)
+                    finish(state: state, success: false, error:
+                        "Installer scripts not found in the app bundle. Nothing was changed. " +
+                        "Download FalconPulsar-Setup.dmg again and retry.")
+                    return
+                }
+            }
             let engineKey = "FP_AI_ENGINE_ENABLED="
             if let line = envText.split(separator: "\n")
                 .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })

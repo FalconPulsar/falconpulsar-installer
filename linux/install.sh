@@ -151,6 +151,14 @@ for _fp_var in FP_DATA_DIR FP_GATEWAY_DATA_DIR FP_ENGINE_DATA_DIR FP_COPILOT_DAT
     eval "${_fp_var}_EXPLICIT=\${${_fp_var}:+1}"
 done
 unset _fp_var
+# --user and --home move every data folder with the stack, except one that was
+# named on its own. One left at the default place is a folder nobody prepares.
+_fp_data_dirs_under_home() {
+    [ -n "${FP_DATA_DIR_EXPLICIT:-}" ] || FP_DATA_DIR="${FP_HOME}/data"
+    [ -n "${FP_GATEWAY_DATA_DIR_EXPLICIT:-}" ] || FP_GATEWAY_DATA_DIR="${FP_HOME}/ai-gateway-data"
+    [ -n "${FP_ENGINE_DATA_DIR_EXPLICIT:-}" ] || FP_ENGINE_DATA_DIR="${FP_HOME}/ai-engine-data"
+    [ -n "${FP_COPILOT_DATA_DIR_EXPLICIT:-}" ] || FP_COPILOT_DATA_DIR="${FP_HOME}/copilot-data"
+}
 FP_DATA_DIR="${FP_DATA_DIR:-${FP_HOME}/data}"
 FP_GATEWAY_DATA_DIR="${FP_GATEWAY_DATA_DIR:-${FP_HOME}/ai-gateway-data}"
 # Optional AI Engine (author/simulate/deploy agents). Off by default; its
@@ -252,11 +260,10 @@ while [ $# -gt 0 ]; do
                     FP_HOME="/home/${FP_USER}"
                 fi
             fi
-            FP_DATA_DIR="${FP_HOME}/data"
-            FP_GATEWAY_DATA_DIR="${FP_HOME}/ai-gateway-data"
+            _fp_data_dirs_under_home
             shift 2
             ;;
-        --home)        FP_HOME="$2"; FP_HOME_EXPLICIT=1; FP_DATA_DIR="${FP_HOME}/data"; FP_GATEWAY_DATA_DIR="${FP_HOME}/ai-gateway-data"; shift 2 ;;
+        --home)        FP_HOME="$2"; FP_HOME_EXPLICIT=1; _fp_data_dirs_under_home; shift 2 ;;
         --data-dir)
             FP_DATA_DIR="$2"
             # shellcheck disable=SC2034  # consumed via eval in the .env carry-forward

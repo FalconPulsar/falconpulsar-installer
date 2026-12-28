@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -36,6 +38,32 @@ var stackProvides = map[string]bool{
 	// service, and FP_PG_<SERVICE>_PASSWORD / FP_PG_HOST in its environment.
 	// Wired for Command Center and for the AI Engine.
 	"postgres": true,
+}
+
+// stackWiring is the text each name needs in the compose.yml of the stack on
+// this machine. fp can be newer than that file: nothing but the installer
+// replaces it, so what this fp's own release provides is not what this stack
+// has. An image let through on the strength of the first alone starts with no
+// database and stops.
+var stackWiring = map[string]string{
+	"postgres": "FP_PG_GATEWAY_PASSWORD",
+}
+
+// stackLacks lists the names this installer provides and the compose.yml in
+// the stack's folder does not carry. A file that cannot be read says nothing:
+// the update fails on it by itself.
+func stackLacks() map[string]bool {
+	body, err := os.ReadFile(filepath.Join(HomeDir(), "compose.yml"))
+	if err != nil {
+		return nil
+	}
+	lacks := map[string]bool{}
+	for name, text := range stackWiring {
+		if !strings.Contains(string(body), text) {
+			lacks[name] = true
+		}
+	}
+	return lacks
 }
 
 // UnmetRequirement is one component whose published image needs something
@@ -90,11 +118,13 @@ func parseRequires(imageJSON []byte) ([]string, error) {
 	return names, nil
 }
 
-// missingRequirements returns the names this installer does not provide.
+// missingRequirements returns the names this installer does not provide, or
+// that the stack on this machine was not given yet.
 func missingRequirements(requires []string) []string {
 	var missing []string
+	lacks := stackLacks()
 	for _, name := range requires {
-		if !stackProvides[name] {
+		if !stackProvides[name] || lacks[name] {
 			missing = append(missing, name)
 		}
 	}
@@ -137,11 +167,15 @@ func CheckImageRequirements(ctx context.Context) []UnmetRequirement {
 	}
 	var unmet []UnmetRequirement
 	hub := &hubProbe{}
+	lacking := len(stackLacks()) > 0
 	for _, spec := range componentsForCheck() {
 		ref := componentImageRef(registry, tag, spec.imageBaseName)
 		// The image this component already runs needs nothing new, and
-		// reading it would spend downloads (hubdigest.go).
-		if local, err := localManifestDigest(ctx, spec.containerName, ref); err == nil && local != "" {
+		// reading it would spend downloads (hubdigest.go). Not so on a stack
+		// that lacks something: it may already run an image it cannot serve.
+		if lacking {
+			// asked below
+		} else if local, err := localManifestDigest(ctx, spec.containerName, ref); err == nil && local != "" {
 			if remote, _ := hub.digest(ctx, ref); remote == local {
 				continue
 			}
@@ -161,10 +195,11 @@ func UnmetRequirementsMessage(unmet []UnmetRequirement) string {
 	for _, u := range unmet {
 		// The names are shown as the image gives them: an installer that
 		// knew better words for one would also provide it.
-		fmt.Fprintf(&b, "  The new %s image (%s) needs: %s.\n  The installer on this machine does not set that up.\n\n",
+		fmt.Fprintf(&b, "  The new %s image (%s) needs: %s.\n  This installation does not have it yet.\n\n",
 			u.Component, u.ImageRef, strings.Join(u.Missing, ", "))
 	}
-	b.WriteString("Update the FalconPulsar installer first, then run this update again:\n")
+	b.WriteString("Run the current FalconPulsar installer on this machine and choose Upgrade in place.\n")
+	b.WriteString("It adds what is missing, brings the new images and keeps your data and settings:\n")
 	b.WriteString("  " + installerReleaseURL + "\n")
 	return b.String()
 }

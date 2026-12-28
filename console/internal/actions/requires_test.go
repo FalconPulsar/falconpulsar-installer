@@ -162,3 +162,39 @@ func TestApplyUpdatesRefusesBeforeChangingAnything(t *testing.T) {
 		t.Errorf(".env was rewritten:\n%s", after)
 	}
 }
+
+// An fp newer than the stack's own compose.yml: the update must stop before it
+// pulls images that file cannot serve, also when they already run.
+func TestAnOldComposeFileStopsTheUpdate(t *testing.T) {
+	images := map[string]string{"falconpulsar/ai-gateway:latest": needsPostgres}
+	for _, c := range []struct {
+		name, compose string
+		unmet         int
+	}{
+		{"from before the database", "services:\n  ai-gateway:\n    image: x\n", 1},
+		{"with the database", "services:\n  ai-gateway:\n    environment:\n      FP_PG_GATEWAY_PASSWORD: x\n", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stackWith(t, "", images)
+			if err := os.WriteFile(filepath.Join(os.Getenv("FP_HOME"), "compose.yml"), []byte(c.compose), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			unmet := CheckImageRequirements(context.Background())
+			if len(unmet) != c.unmet {
+				t.Fatalf("unmet = %+v", unmet)
+			}
+			if c.unmet > 0 && !strings.Contains(UnmetRequirementsMessage(unmet), "Upgrade in place") {
+				t.Error("the message does not say what to run")
+			}
+		})
+	}
+	compose, err := os.ReadFile(filepath.Join("..", "..", "..", "shared", "compose.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range stackWiring {
+		if !stackProvides[name] || !strings.Contains(string(compose), text) {
+			t.Errorf("stackWiring[%q] = %q is not in shared/compose.yml", name, text)
+		}
+	}
+}

@@ -46,8 +46,12 @@ class UpgradeGuards(unittest.TestCase):
         self.check_headers({'truncated.fpf': b'FPFILE01'}, False)
         self.check_headers({'unknown.fpf': b'x' * 256}, False)
 
+    # The functions stop and start containers by their fixed names. A test that
+    # brings no docker of its own gets this one, never the machine's.
+    NO_DOCKER = 'docker() { return 1; }\n'
+
     def shell(self, script):
-        return subprocess.run(['bash', '-c', f'. "{EXISTING}"\nlog_error() {{ echo "$*" >&2; }}\n' + script], capture_output=True, text=True)
+        return subprocess.run(['bash', '-c', f'. "{EXISTING}"\n{self.NO_DOCKER}log_error() {{ echo "$*" >&2; }}\n' + script], capture_output=True, text=True)
 
     def test_healthy_container_passes(self):
         result = self.shell('docker() { echo "running healthy"; }; fp_wait_upgrade_container example 1')
@@ -100,12 +104,16 @@ class UpgradeGuards(unittest.TestCase):
         fp.write_text('#!/bin/sh\n' + body)
         fp.chmod(0o755)
 
-    LOGS = 'log_step() { :; }; log_warn() { echo "$*" >&2; }; log_success() { echo "$*"; }\n'
+    # What fp leaves: the records under names of its own.
+    ARCHIVE = ('t=$(mktemp -d); mkdir -p "$t/gateway" "$t/engine/db" "$t/copilot"\n'
+               'cp "$FP_HOME"/ai-gateway-data/conversations.db "$t/gateway/"; cp "$FP_HOME"/ai-engine-data/db/fp-agentics.db "$t/engine/db/"\n'
+               'cp "$FP_HOME"/copilot-data/command-center.db "$t/copilot/"; tar -C "$t" -czf "$out" .; rm -rf "$t"\n')
+    LOGS = 'log_step() { :; }; log_info() { echo "$*"; }; log_error() { echo "$*" >&2; }; log_warn() { echo "$*" >&2; }; log_success() { echo "$*"; }\n'
 
     def test_a_backup_is_made_before_the_first_move_and_holds_no_core(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = self.stack(tmp)
-            self.fake_fp(home, 'echo "$FP_HOME|$*" > "$FP_HOME/called"; for a; do out="$a"; done; echo archive > "$out"\n')
+            self.fake_fp(home, 'echo "$FP_HOME|$*" > "$FP_HOME/called"; for a; do out="$a"; done; ' + self.ARCHIVE)
             result = self.shell(self.LOGS + f'fp_backup_before_database_move "{home}" && echo "made:$_FP_DB_MOVE_BACKUP"')
             self.assertEqual(result.returncode, 0, result.stderr)
             made = list((home / 'backups').glob('before-database-*.tar.gz'))
@@ -115,20 +123,194 @@ class UpgradeGuards(unittest.TestCase):
             called = (home / 'called').read_text()
             self.assertTrue(called.startswith(f'{home}|backup --skip-core '), called)
 
+    # Docker that knows each service's state, and records what was done to it.
+    STATES = r"""
+docker() {
+  case "$1" in
+    inspect) for a; do n="$a"; done; f="$DIR/state-$n"; [ -f "$f" ] || return 1
+      case "$*" in *RestartCount*) cat "$f" ;; *) cut -d" " -f1,2 "$f" ;; esac ;;
+    stop) for a; do n="$a"; done; echo "stop $n" >> "$DIR/did"; [ "${NOSTOP:-}" != "$n" ] || return 1; echo "exited none 0" > "$DIR/state-$n" ;;
+    start) echo "start $2" >> "$DIR/did" ;;
+    compose) echo "${SERVICES:-ai-gateway ai-engine copilot}" | tr ' ' '\n' ;;
+    *) echo "docker $*" >> "$DIR/did" ;;
+  esac
+}
+"""
+
+    def states(self, tmp, gateway='running healthy 0', engine='running healthy 0', copilot='running healthy 0'):
+        for name, state in (('ai-gateway', gateway), ('ai-engine', engine), ('copilot', copilot)):
+            if state: (Path(tmp) / f'state-falconpulsar-{name}').write_text(state + '\n')
+        return self.LOGS + f'DIR="{tmp}"\n' + self.STATES
+
+    def did(self, tmp):
+        file = Path(tmp) / 'did'
+        return file.read_text().splitlines() if file.exists() else []
+
     def test_a_failed_backup_stops_the_upgrade_before_anything_changes(self):
-        for body in ['exit 3\n', 'exit 0\n', None]:   # fails, writes nothing, is not there
+        # fp fails, writes nothing, or is not there; and the files cannot be copied either.
+        for body in ['exit 3\n', 'exit 0\n', None]:
             with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
                 home = self.stack(tmp)
                 if body is not None: self.fake_fp(home, body)
                 before = (home / 'compose.yml').read_text()
-                result = self.shell(self.LOGS + 'fp_registry_ensure_access() { return 0; }; docker() { echo "docker $*" >&2; }\n'
+                result = self.shell(self.states(tmp) + 'fp_registry_ensure_access() { return 0; }\n'
+                                    '_fp_run_fp() { shift; case "$1" in /bin/sh) return 1;; esac; "$@"; }\n'
                                     'fp_compose_pull_with_retry() { echo "docker pull" >&2; return 2; }\n'
                                     f'FP_INSTALL_ACTION=upgrade REPO_ROOT="{ROOT}"; fp_try_upgrade_fastpath "{home}"')
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn('Nothing was changed', result.stderr)
-                self.assertNotIn('docker ', result.stderr)
+                self.assertNotIn('docker pull', result.stderr)
                 self.assertEqual((home / 'compose.yml').read_text(), before)
                 self.assertEqual(list((home / 'backups').glob('*')) if (home / 'backups').exists() else [], [])
+                # What was stopped for the copy runs again.
+                did = self.did(tmp)
+                self.assertEqual(sorted(d[6:] for d in did if d.startswith('start ')),
+                                 sorted(d[5:] for d in did if d.startswith('stop ')))
+                self.assertEqual(len(did), 6, did)
+
+    def test_a_service_that_keeps_failing_is_stopped_before_fp_makes_the_backup(self):
+        # A site that got the new images without the database: this is the
+        # upgrade that repairs it, and an old fp cannot copy a restarting service.
+        body = ('grep -q -e restarting -e unhealthy "$DIR"/state-* && exit 1\n'
+                'for a; do out="$a"; done; ' + self.ARCHIVE)
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp)
+            self.fake_fp(home, body)
+            result = self.shell(self.states(tmp, gateway='restarting unhealthy 9', engine='running unhealthy 0') +
+                                f'export DIR; fp_backup_before_database_move "{home}"; echo "rc:$?"')
+            self.assertIn('rc:0', result.stdout, result.stderr)
+            self.assertEqual(self.did(tmp), ['stop falconpulsar-ai-gateway', 'stop falconpulsar-ai-engine'])  # the healthy one runs on
+            self.assertEqual(len(list((home / 'backups').glob('before-database-*.tar.gz'))), 1)
+
+    def test_the_files_are_copied_when_fp_cannot_make_the_backup(self):
+        for body in ['echo half > "$4"; exit 3\n', None]:
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                home = self.stack(tmp)
+                (home / 'ai-gateway-data/conversations.db-wal').write_text('latest')
+                if body is not None: self.fake_fp(home, body)
+                result = self.shell(self.states(tmp) + f'fp_backup_before_database_move "{home}"; echo "rc:$? [$_FP_DB_MOVE_BACKUP]"')
+                made = list((home / 'backups').glob('*'))
+                self.assertEqual(len(made), 1, result.stderr)
+                self.assertTrue(made[0].name.startswith('files-before-database-'))
+                self.assertIn(f'rc:0 [{made[0]}]', result.stdout)
+                self.assertEqual(made[0].stat().st_mode & 0o777, 0o600)   # it holds .env
+                import tarfile
+                with tarfile.open(made[0]) as tar: names = {'/' + n for n in tar.getnames()}
+                self.assertEqual(names, {str(home / n) for n in (
+                    '.env', 'compose.yml', 'ai-gateway-data/conversations.db', 'ai-gateway-data/conversations.db-wal',
+                    'ai-engine-data/db/fp-agentics.db', 'copilot-data/command-center.db')})
+                self.assertEqual([d.split()[0] for d in self.did(tmp)], ['stop'] * 3 + ['start'] * 3)  # no copy under a running service
+
+    def test_the_journals_are_listed_after_the_services_stopped(self):
+        # A clean stop removes one, a hard one leaves one that was not there.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp)
+            (home / 'copilot-data/command-center.db-wal').write_text('gone at the stop')
+            stop = (f'eval "$(declare -f docker | sed "1s/docker/told/")"; docker() {{ if [ "$1" = stop ]; then rm -f "{home}/copilot-data/command-center.db-wal"; '
+                    f'echo late > "{home}/ai-gateway-data/conversations.db-wal"; fi; told "$@"; }}\n')
+            result = self.shell(self.states(tmp) + stop + f'fp_backup_before_database_move "{home}"; echo "rc:$?"')
+            self.assertIn('rc:0', result.stdout, result.stderr)
+            names = self.archived(home)
+            self.assertIn('conversations.db-wal', names)
+            self.assertNotIn('command-center.db-wal', names)
+
+    def archived(self, home):
+        import tarfile
+        with tarfile.open(next((home / 'backups').glob('files-*.tar.gz'))) as tar:
+            return [Path(n).name for n in tar.getnames()]
+
+    def test_an_fp_that_does_not_know_a_record_does_not_make_the_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp)
+            (home / 'ai-gateway-data/outside.db').write_text('newer than this fp')
+            self.fake_fp(home, 'for a; do out="$a"; done; ' + self.ARCHIVE)
+            result = self.shell(self.states(tmp) + f'fp_backup_before_database_move "{home}"; echo "rc:$?"')
+            self.assertIn('rc:0', result.stdout, result.stderr)
+            self.assertIn('outside.db', self.archived(home))
+
+    def test_the_records_are_found_however_env_names_their_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp)
+            paths = {str(home / n) for n in ('ai-gateway-data/conversations.db', 'ai-engine-data/db/fp-agentics.db', 'copilot-data/command-center.db')}
+            (home / 'data').rmdir()
+            (Path(tmp) / 'disk/data').mkdir(parents=True)
+            (home / 'data').symlink_to(Path(tmp) / 'disk/data')
+            for env in (f'FP_DATA_DIR={home}/data\r\n', f'FP_DATA_DIR="{home}/data"\n', f"FP_DATA_DIR='{home}/data/'\n",
+                        f'FP_DATA_DIR={home}/data\nFP_COPILOT_DATA_DIR={home}/data-x/../copilot-data\n',
+                        f'FP_DATA_DIR={home}/data\nFP_GATEWAY_DATA_DIR=./ai-gateway-data\n'):
+                with self.subTest(env=env):
+                    (home / 'data-x').mkdir(exist_ok=True)
+                    (home / '.env').write_bytes(env.encode())
+                    found = self.shell(f'_fp_legacy_store_paths "{home}"').stdout.splitlines()
+                    self.assertLessEqual(paths, set(found))
+
+    def test_an_interrupted_upgrade_starts_again_what_it_stopped(self):
+        for signal in ('INT', 'TERM', 'HUP'):
+            with self.subTest(signal=signal), tempfile.TemporaryDirectory() as tmp:
+                result = self.shell(self.states(tmp) + '_fp_upgrade_fastpath_run() { _fp_stop_record_services all; kill -%s $$; sleep 5; }\n'
+                                    'fp_try_upgrade_fastpath "$DIR"; echo went on' % signal)
+                self.assertEqual(result.returncode, 130)
+                self.assertNotIn('went on', result.stdout)
+                self.assertEqual(len([d for d in self.did(tmp) if d.startswith('start ')]), 3)
+
+    def test_no_copy_is_made_under_a_service_that_does_not_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp)
+            result = self.shell(self.states(tmp) + f'NOSTOP=falconpulsar-ai-engine; fp_backup_before_database_move "{home}"; echo "rc:$?"')
+            self.assertIn('rc:1', result.stdout)
+            self.assertEqual(list((home / 'backups').glob('*')), [])
+
+    def test_the_first_copy_into_the_database_may_take_its_time_but_not_fail(self):
+        def wait(states, after='', env=''):
+            with tempfile.TemporaryDirectory() as tmp:
+                return self.shell(self.states(tmp, **states) + f'sleep() {{ n=$((${{n:-0}}+1)); {after} }}\n'
+                                  f'{env or ':'}; fp_wait_database_move "{tmp}" "" 5; echo "rc:$?"')
+        ready = 'if [ $n -ge 2 ]; then echo "running healthy 0" > "$DIR/state-falconpulsar-ai-engine"; fi;'
+        # Docker says unhealthy while the Engine copies: it is waited for.
+        self.assertIn('rc:0', wait({'engine': 'running unhealthy 0', 'copilot': None}, ready).stdout)
+        # It failed in an earlier life, and copies now.
+        self.assertIn('rc:0', wait({'engine': 'running starting 9'}, ready).stdout)
+        again = 'echo "restarting unhealthy $n" > "$DIR/state-falconpulsar-ai-gateway";'
+        result = wait({'gateway': 'restarting unhealthy 0'}, again)
+        self.assertIn('rc:1', result.stdout)
+        self.assertIn('docker logs --tail 20 falconpulsar-ai-gateway', result.stderr)
+        self.assertIn('rc:1', wait({'copilot': 'exited none 0'}).stdout)
+        # Command Center was switched off; its old container is nobody's concern.
+        self.assertIn('rc:0', wait({'copilot': 'exited none 0'}, env='SERVICES="ai-gateway ai-engine"').stdout)
+        self.assertIn('rc:1', wait({'engine': 'running starting 0'}, 'command sleep 1;').stdout)   # the limit
+
+    def test_core_is_checked_when_its_container_was_removed(self):
+        docker = ('docker() { case "$1" in compose) echo core:new;; inspect) return 1;; run) cat >/dev/null; echo "$*";; esac; }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp)
+            call = self.LOGS + docker + f'REPO_ROOT="{ROOT}"; fp_core_upgrade_preflight "{home}"; echo "rc:$?"'
+            self.assertIn('rc:1', self.shell(call).stdout)            # .env names no user
+            with (home / '.env').open('a') as env: env.write('FP_UID=1500\nFP_GID=1501\n')
+            out = self.shell(call).stdout
+            self.assertIn('rc:0', out)
+            self.assertIn(f'--mount type=bind,source={home}/data,target=/data,readonly --user 1500:1501', out)
+
+    def test_a_published_script_asks_the_terminal_when_it_is_piped(self):
+        bundle = subprocess.run(['bash', str(ROOT / '.github/scripts/bundle.sh'), 'linux'], capture_output=True, text=True, check=True).stdout
+        head = bundle[:bundle.index('# Extract the embedded')]
+        script = head + 'read -r answer || answer=none\necho "answer:$answer args:$*"\nexit 7\n'
+        result = subprocess.run(['setsid', 'bash', '-s', '--', 'a', 'b c'], input=script, capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout.strip()), (7, 'answer:none args:a b c'), result.stderr)
+        # bash -c "$(curl ...)" has its script already: nothing is read from the keyboard.
+        result = subprocess.run(['bash', '-c', script, 'x', 'a'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertEqual((result.returncode, result.stdout.strip()), (7, 'answer:none args:a'), result.stderr)
+
+    def test_home_moves_every_data_folder_that_was_not_named(self):
+        # One left at the default place belonged to nobody, and the Engine could not start.
+        text = (ROOT / 'linux/install.sh').read_text()
+        head = text[text.index('for _fp_var in FP_DATA_DIR'):text.index('# AI Engine is now a STANDARD service')]
+        args = text[text.index('while [ $# -gt 0 ]; do'):text.index('        --data-dir)')] + 'esac; done\n'
+        show = 'echo "$FP_DATA_DIR $FP_GATEWAY_DATA_DIR $FP_ENGINE_DATA_DIR ${FP_COPILOT_DATA_DIR:-}"\n'
+        for flags, want in (('--home /srv/fp', '/srv/fp/data /srv/fp/ai-gateway-data /mnt/engine /srv/fp/copilot-data'),
+                            ('--user ann', '/home/ann/data /home/ann/ai-gateway-data /mnt/engine /home/ann/copilot-data')):
+            result = subprocess.run(['bash', '-c', f'FP_HOME=/home/x; FP_INSTALL_MODEL=system; FP_ENGINE_DATA_DIR=/mnt/engine\nset -- {flags}\n' + head + args + show],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.stdout.strip(), want, result.stderr)
 
     def test_no_backup_when_there_is_nothing_to_move_or_the_operator_holds_a_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -176,11 +358,11 @@ class UpgradeGuards(unittest.TestCase):
               '  exec) cat >/dev/null; printf "%s\\n" "$COPIES"; return "${EXEC:-0}";; *) echo "running healthy";; esac; }\n'
               'log_error() { echo "$*" >&2; }\n')
 
-    def second(self, home, copies, env=''):
+    def second(self, home, copies, env='', then=':'):
         calls = Path(home).parent / 'calls'
         calls.write_text('')
         result = self.shell(self.LOGS + self.DOCKER + f'CALLS="{calls}"; COPIES="{copies}"; {env}\n'
-                            f'fp_check_second_database_move "{home}" ""; echo "rc:$?"')
+                            f'_fp_remember_put_back "{home}"; {then}; fp_check_second_database_move "{home}" ""; echo "rc:$?"')
         return result, calls.read_text()
 
     def test_a_second_attempt_stops_and_names_the_files_the_database_already_holds(self):
@@ -194,6 +376,30 @@ class UpgradeGuards(unittest.TestCase):
             self.assertIn('FP_DATABASE_MOVE=use-files', result.stderr)
             named = [line.strip() for line in result.stderr.splitlines() if line.startswith('  /')]
             self.assertEqual(named, [f'{home}/ai-gateway-data/conversations.db', f'{home}/ai-engine-data/db/fp-agentics.db'])
+
+    def test_a_second_attempt_asks_nothing_about_files_a_failed_upgrade_put_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.stack(tmp, files=('ai-gateway-data/conversations.db.migrated-20261204T124033Z',
+                                          'ai-gateway-data/ssr.db.migrated-20261204T124033Z'))
+            for _ in range(2):      # failing twice forgets nothing
+                self.shell(self.LOGS + f'_FP_DB_MOVE_SINCE=20261204T124000Z; fp_database_move_failed "{home}"')
+            copies = 'gateway|conversations.db\ngateway|ssr.db'
+            result, _ = self.second(home, copies)
+            self.assertIn('rc:0', result.stdout, result.stderr)
+            # The upgrade's own backup may tidy a journal into the file.
+            result, _ = self.second(home, copies, then=f'echo tidied > "{home}/ai-gateway-data/ssr.db"')
+            self.assertIn('rc:0', result.stdout, result.stderr)
+            self.shell(f'cp "{home}/ai-gateway-data/conversations.db" "{home}/ai-gateway-data/ssr.db"')
+            # fp, which may do that, is not asked for a backup of such files.
+            self.fake_fp(home, 'echo asked > "$FP_HOME/asked"; exit 1\n')
+            result = self.shell(self.states(tmp) + f'_fp_remember_put_back "{home}"; fp_backup_before_database_move "{home}"; echo "rc:$?"')
+            self.assertIn('rc:0', result.stdout, result.stderr)
+            self.assertFalse((home / 'asked').exists())
+            # The previous version ran in between and wrote to one of them.
+            (home / 'ai-gateway-data/ssr.db').write_text('new work')
+            result, _ = self.second(home, copies)
+            self.assertIn('rc:1', result.stdout)
+            self.assertEqual([l.strip() for l in result.stderr.splitlines() if l.startswith('  /')], [f'{home}/ai-gateway-data/ssr.db'])
 
     def test_a_second_attempt_goes_on_when_the_operator_chose_the_database(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -439,9 +645,11 @@ log_error() { echo "$*" >&2; }
             'fp_take_rollback_point "$home" || return 2',               # the way back, first
             'fp_backup_before_database_move "$home" || return 2',       # before anything is changed
             'cp "${shared_dir}/compose.yml" "${home}/compose.yml"',
+            "'^FP_GATEWAY_SECRET=.'",                                   # the gateway does not start without it
             'fp_check_second_database_move "$home" "$_fp_profiles" || return 2',
             '_FP_DB_MOVE_SINCE="$(date -u +%Y%m%dT%H%M%SZ)"',
-            'docker compose $_fp_profiles up -d ) || return 2')]        # the services start
+            'docker compose $_fp_profiles up -d ) || return 2',         # the services start
+            'fp_wait_database_move "$home"')]
         self.assertEqual(order, sorted(order))
 
     def test_published_bundles_include_the_complete_checker(self):
@@ -470,7 +678,7 @@ log_error() { echo "$*" >&2; }
     COMMON = ROOT / 'shared/lib/common.sh'
 
     def shell_with_common(self, script, env=None):
-        prelude = f'. "{self.COMMON}"\n. "{EXISTING}"\n'
+        prelude = f'. "{self.COMMON}"\n. "{EXISTING}"\n' + self.NO_DOCKER
         return subprocess.run(['bash', '-c', prelude + script], capture_output=True, text=True, env=env)
 
     def migrate(self, content):

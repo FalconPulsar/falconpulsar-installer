@@ -215,6 +215,7 @@ func TestRemoveTakesWhatMayGoAndLeavesTheRest(t *testing.T) {
 	inside := filepath.Join(r.w.Env.EngineDir, ".pre-restore-20261201-080000")
 	r.file(filepath.Join(inside, "x"), 30)
 	backup := r.file(filepath.Join(r.home, "backups", "before-database-20261204T124000Z.tar.gz"), 50)
+	copied := r.file(filepath.Join(r.home, "backups", "files-before-database-20261204T124000Z.tar.gz"), 50)
 	plain := r.file(filepath.Join(r.home, "backups", "falconpulsar-backup-20261204-124033.tar.gz"), 50)
 	r.asides = []databackup.AsideInDatabase{
 		{Kind: "database", Name: "falconpulsar_pre_restore_20261201_080000", Bytes: 1000, SetAsideAt: now.Add(-19 * 24 * time.Hour)},
@@ -226,7 +227,7 @@ func TestRemoveTakesWhatMayGoAndLeavesTheRest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out.String())
 	}
-	for _, gone := range []string{old, folder, inside, backup} {
+	for _, gone := range []string{old, folder, inside, backup, copied} {
 		if exists(gone) {
 			t.Errorf("%s is still there", gone)
 		}
@@ -239,7 +240,7 @@ func TestRemoveTakesWhatMayGoAndLeavesTheRest(t *testing.T) {
 	if len(r.dropped) != 1 || r.dropped[0] != "database falconpulsar_pre_restore_20261201_080000" {
 		t.Errorf("dropped %v", r.dropped)
 	}
-	if !strings.Contains(out.String(), "Removed 5 (") || !strings.Contains(out.String(), "5 can be removed") ||
+	if !strings.Contains(out.String(), "Removed 6 (") || !strings.Contains(out.String(), "6 can be removed") ||
 		!strings.Contains(out.String(), "2 stay") {
 		t.Errorf("output:\n%s", out.String())
 	}

@@ -101,7 +101,7 @@ var (
 	// store.db.migrated-20261204T124033Z, and the journal renamed beside it
 	// (store.db.migrated-20261204T124033Z-wal).
 	migratedName = regexp.MustCompile(`\.migrated-(\d{8}T\d{6}Z)(-wal|-shm|-journal)?$`)
-	moveBackup   = regexp.MustCompile(`^before-database-(\d{8}T\d{6}Z)\.tar\.gz$`)
+	moveBackup   = regexp.MustCompile(`^(?:files-)?before-database-(\d{8}T\d{6}Z)\.tar\.gz$`)
 	// data.pre-restore-20261204-124033, ai_config.db.pre-restore-…, and
 	// .pre-restore-… inside a data folder that is a mount point.
 	asideName = regexp.MustCompile(`\.pre-restore-(\d{8}-\d{6})(-\d{1,3})?$`)

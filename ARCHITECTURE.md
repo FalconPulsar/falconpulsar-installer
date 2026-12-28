@@ -513,6 +513,27 @@ Engine and Command Center, which do the same) before it calls the update
 failed. `fp update` refuses a Gateway image labelled
 `com.falconpulsar.requires=postgres` on a stack with no database service.
 
+**Upgrading a stack from before the database, with the installer.** Such a
+stack may already have the new images (`docker compose pull`, an older `fp`),
+with the three services failing at start. One run of the installer repairs it
+(`_fp_upgrade_fastpath_run` in `shared/lib/existing.sh`):
+
+- Services that keep failing are stopped first, or `fp` could not copy their
+  files. The backup is made by the installed `fp`. When it is missing, fails or
+  leaves a record out, the installer copies the files itself, with the services
+  stopped, into `backups/files-before-database-<time>.tar.gz` (a plain archive;
+  `fp restore` does not read it). No backup, no upgrade.
+- Whatever the installer stopped is started again when the upgrade stops before
+  the containers are replaced, also on Ctrl-C.
+- After the start it waits up to an hour for the first copy, and reports every
+  30 seconds. A service that stops or keeps restarting ends the wait.
+- When the upgrade fails after that, the files go back under their own names,
+  and `backups/.put-back-after-failed-move` keeps their checksums. The next run
+  goes on with the database for the files that are still the same, and asks
+  (`FP_DATABASE_MOVE`) only about those that changed.
+
+The macOS app hands such a stack to `macos/install.sh`.
+
 The Engine's catalogue cache (tables `engine.catalog_*`) travels as empty
 tables (`--exclude-table-data`): its rows are read again from the customer's
 databases.
@@ -717,6 +738,9 @@ So an image says what it needs, and `fp update` checks before it pulls:
   update the installer first. `fp update` (the check) shows the same on the
   component's row, and `--json` carries `needs_installer` and
   `installer_too_old`.
+- The stack's own `compose.yml` counts, not only the installer's list: a newer
+  `fp` on a stack whose file has no database refuses too, also when the new
+  images already run, and names the installer as the thing to run.
 - An image that cannot be read (offline, no access) stops nothing: the pull
   that follows fails on the same cause.
 

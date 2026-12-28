@@ -97,6 +97,28 @@ if [ -z "${BASH_VERSION:-}" ]; then
     exit 1
 fi
 
+# ── Piped into bash (curl … | sudo bash) ────────────────────────────────────
+# Standard input is then this script, not the keyboard: a question would read
+# the script's next line as its answer. The rest of the script goes to a file
+# and runs from there, with the terminal as its input, or none when there is no
+# terminal (each question then takes its default).
+if [ -z "${BASH_SOURCE[0]:-}" ] && [ -z "${BASH_EXECUTION_STRING:-}" ]; then
+    __FP_PIPED="$(mktemp -t falconpulsar-piped-XXXXXXXX)" || exit 1
+    cat > "$__FP_PIPED" || exit 1
+    if [ ! -s "$__FP_PIPED" ]; then
+        echo "ERROR: the installer did not arrive whole; download it and run the file." >&2
+        exit 1
+    fi
+    if { : </dev/tty; } 2>/dev/null; then
+        bash "$__FP_PIPED" "$@" </dev/tty
+    else
+        bash "$__FP_PIPED" "$@" </dev/null
+    fi
+    __fp_rc=$?
+    rm -f "$__FP_PIPED"
+    exit "$__fp_rc"
+fi
+
 set -o errexit
 set -o nounset
 set -o pipefail
