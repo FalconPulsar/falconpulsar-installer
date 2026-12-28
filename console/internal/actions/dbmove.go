@@ -14,8 +14,9 @@ package actions
 //     too (a second attempt), and names the files;
 //  3. puts the files back under their own names if it fails afterwards.
 //
-// The installer's own upgrade does the same (shared/lib/existing.sh). Keep
-// the two in step: same order, same switches, same words.
+// The installer's own upgrade does 1 and 2 the same (shared/lib/existing.sh):
+// same order, same switches, same words. It copies the files itself where fp
+// cannot, and it does not do 3: its next run goes on with the database.
 
 import (
 	"context"

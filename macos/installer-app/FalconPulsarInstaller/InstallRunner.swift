@@ -127,6 +127,21 @@ enum InstallRunner {
             return
         }
 
+        // An upgrade in place asks nothing, so what the wizard holds are its
+        // defaults: the site's own answers are used.
+        let siteEnv = (state.installAction == .upgrade && state.upgradeFastPathViable)
+            ? ((try? String(contentsOfFile: "\(NSHomeDirectory())/falconpulsar/.env", encoding: .utf8)) ?? "") : ""
+        func siteValue(_ key: String) -> String? {
+            guard let line = siteEnv.components(separatedBy: .newlines)
+                .last(where: { $0.hasPrefix(key + "=") }) else { return nil }
+            let value = String(line.dropFirst(key.count + 1))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            return value.isEmpty ? nil : value
+        }
+        let siteRegistry = siteValue("FP_REGISTRY")
+        let siteCookieSecure = siteValue("FP_COOKIE_SECURE")
+
         // Step 2: Registry access
         updateStep(2, .running)
         log("[info] Step 3/7: Registry access")
@@ -135,7 +150,7 @@ enum InstallRunner {
             updateStep(2, .skipped)
         } else {
             let result = ShellRunner.testRegistryAccess(
-                registry: state.registryUrl,
+                registry: siteRegistry ?? state.registryUrl,
                 user: state.registryUser,
                 pass: state.registryPass
             )
@@ -220,10 +235,15 @@ enum InstallRunner {
             let hasDatabase = composeText.contains("FP_PG_GATEWAY_PASSWORD")
                 && envText.split(separator: "\n")
                     .contains { $0.hasPrefix("FP_PG_GATEWAY_PASSWORD=") && $0.count > "FP_PG_GATEWAY_PASSWORD=".count }
+            // The script writes that password before it starts the stack. When it
+            // stopped in between, the records are still files and the database
+            // was never made: the script has to finish.
             let recordsToMove = ["ai-gateway-data/conversations.db", "ai-gateway-data/ai_config.db",
                                  "ai-engine-data/db/fp-agentics.db", "copilot-data/command-center.db"]
                 .contains { FileManager.default.fileExists(atPath: "\(stackHome)/\($0)") }
-            if upgradeFastPath && (!hasDatabase || recordsToMove) {
+            let neverStarted = recordsToMove && ShellRunner.run(
+                "\(dockerPath) volume inspect falconpulsar-postgres-data >/dev/null 2>&1", timeout: 30).1 != 0
+            if upgradeFastPath && (!hasDatabase || neverStarted) {
                 log("[info] This stack's records move into the database — running the installer script for it")
                 upgradeFastPath = false
                 if findInstallScript() == nil {
@@ -432,7 +452,7 @@ enum InstallRunner {
             "export FP_INSTALL_ACTION='\(sh(state.installAction.rawValue))'",
             "export FP_ADMIN_USER='\(sh(state.adminUser))'",
             "export FP_ADMIN_PASS='\(sh(state.adminPass))'",
-            "export FP_REGISTRY='\(sh(state.registryUrl))'",
+            "export FP_REGISTRY='\(sh(siteRegistry ?? state.registryUrl))'",
             "export FP_REGISTRY_USER='\(sh(state.registryUser))'",
             "export FP_REGISTRY_PASS='\(sh(state.registryPass))'",
             state.registrySkip ? "export FP_REGISTRY_SKIP=1" : "",
@@ -455,7 +475,7 @@ enum InstallRunner {
             // Front-door HTTPS declaration. Drives the Secure flag and
             // __Host- prefix on session cookies. The bash installer's
             // `prompt_transport_mode` reads this and skips the prompt.
-            "export FP_COOKIE_SECURE=\(state.cookieSecure ? "true" : "false")",
+            "export FP_COOKIE_SECURE='\(sh(siteCookieSecure ?? (state.cookieSecure ? "true" : "false")))'",
             // Use the bundled fp binary instead of downloading from GitHub
             // releases. Path is the macOS-arm64 binary embedded by build-dmg.sh.
             FileManager.default.fileExists(atPath: bundledFp)

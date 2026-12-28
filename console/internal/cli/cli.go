@@ -988,6 +988,9 @@ func cmdUpdate() *cobra.Command {
 					if reason := actions.RegistryErrorReason(comp.Error); reason != "" {
 						fmt.Printf("       %s\n", reason)
 					}
+				case len(comp.NeedsInstaller) > 0 && !comp.UpdateAvailable:
+					fmt.Printf("  %s  %-*s needs what only the installer adds (%s)\n",
+						colorText("!", colorYellow), nameW, comp.Name, strings.Join(comp.NeedsInstaller, ", "))
 				case len(comp.NeedsInstaller) > 0:
 					fmt.Printf("  %s  %-*s update available, but it needs a newer installer (%s)\n",
 						colorText("!", colorYellow), nameW, comp.Name, strings.Join(comp.NeedsInstaller, ", "))
@@ -1043,8 +1046,8 @@ func cmdUpdate() *cobra.Command {
 				}
 				os.Exit(2)
 			case res.InstallerTooOld:
-				fmt.Println("An update is available, but it needs a newer installer than the one on this machine.")
-				fmt.Printf("Update the installer first: %s\n", res.InstallerReleaseURL)
+				fmt.Println("This installation lacks something the published images need, and only the installer adds it.")
+				fmt.Printf("Run the current installer and choose Upgrade in place: %s\n", res.InstallerReleaseURL)
 			case res.Any:
 				fmt.Println("Run `fp update --apply` to install the update.")
 			case res.HostAny:

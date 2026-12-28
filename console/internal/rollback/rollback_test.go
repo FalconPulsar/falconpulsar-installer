@@ -581,9 +581,24 @@ func TestNoArchiveNeedsAnExplicitChoice(t *testing.T) {
 		t.Fatalf("acted: %v", f.events)
 	}
 
-	// Software only: the data, and the secrets it was written with, stay.
+	// Software only: the data, and the secrets it was written with, stay. A
+	// file the newer software copied into its database gets its name back, or
+	// the older software would start without its record.
+	env := w.loadEnv(w.home)
+	env.GatewayDir = filepath.Join(w.home, "ai-gateway-data")
+	w.loadEnv = func(string) databackup.Env { return env }
+	if err := os.MkdirAll(env.GatewayDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(env.GatewayDir, "conversations.db")
+	if err := os.WriteFile(record+".migrated-20991231T000000Z", []byte("record"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := w.returnTo(context.Background(), ReturnOptions{Yes: true, SoftwareOnly: true}); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(record); err != nil {
+		t.Errorf("the older software does not find its record: %v", err)
 	}
 	if index(f.events, "restore") >= 0 {
 		t.Errorf("software-only placed data: %v", f.events)

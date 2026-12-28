@@ -396,9 +396,16 @@ fp_apply_existing_action() {
 # It also writes FP_UI_PORT explicitly (never leaves it to the compose
 # default), so an older fp console / tray binary — whose own built-in
 # default may still be 8080 — reads the right port straight from .env.
+# _fp_end_env_line <env-file>: a file edited by hand may end without a newline,
+# and the next setting would be glued to its last one.
+_fp_end_env_line() {
+    if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then printf '\n' >> "$1"; fi
+}
+
 fp_migrate_ui_port_80() {
     local home="$1" explicit="${2:-}"
     [ -f "${home}/.env" ] || return 0
+    _fp_end_env_line "${home}/.env"
     [ "$explicit" = "1" ] && return 0
 
     local cur
@@ -524,6 +531,7 @@ fp_core_upgrade_preflight() {
     data_dir="$(_fp_env_value "${stack_home}/.env" FP_DATA_DIR)"
     uid="$(_fp_env_value "${stack_home}/.env" FP_UID)"
     gid="$(_fp_env_value "${stack_home}/.env" FP_GID)"
+    case "$data_dir" in ""|/*) ;; *) data_dir="${stack_home}/${data_dir}" ;; esac
     if [ -z "$data_dir" ] || [ ! -d "$data_dir" ] || [ -z "$uid" ]; then
         log_error "Cannot inspect the existing Core container, and .env does not name its data folder; upgrade compatibility could not be checked."
         return 1
@@ -537,9 +545,9 @@ fp_core_upgrade_preflight() {
 # ── The move of the services' records into the database ────────────────────
 # The AI Gateway, the AI Engine and Command Center kept their records in
 # SQLite files. On their first start with the database each one copies its
-# files into it and renames them <name>.migrated-<UTC time>. The two functions
-# below are the installer's part: a backup before that first start, and the
-# files put back under their own names if the upgrade then fails.
+# files into it and renames them <name>.migrated-<UTC time>. The functions
+# below are the installer's part: a backup before that first start, and a stop
+# when the database and the files both hold a record.
 
 # _fp_env_value <env-file> <key>: the last value of a key as compose reads it
 # (a CR from Windows and one pair of quotes left out), or nothing.
@@ -560,6 +568,7 @@ _fp_legacy_store_paths() {
     # data folder that is a link to another disk does not take these with it.
     if [ -z "$gw_dir" ] && [ -n "$data_dir" ]; then gw_dir="$(dirname "$data_dir")/ai-gateway-data"; fi
     if [ -z "$eng_dir" ] && [ -n "$data_dir" ]; then eng_dir="$(dirname "$data_dir")/ai-engine-data"; fi
+    if [ -z "$cop_dir" ] && [ -n "$data_dir" ]; then cop_dir="$(dirname "$data_dir")/copilot-data"; fi
     [ -n "$cop_dir" ] || cop_dir="${home}/copilot-data"
     # Compose reads a relative folder from the stack's own.
     case "$gw_dir" in ""|/*) ;; *) gw_dir="${home}/${gw_dir}" ;; esac
@@ -804,9 +813,7 @@ fp_backup_before_database_move() {
         return 1
     fi
     local failing="$_FP_STOPPED_SERVICES" name
-    # fp opens the files, which may change them. Those a failed upgrade put back
-    # stay as they are, or the next attempt could not tell they are the same.
-    if [ -x "$fp_bin" ] && [ "${#_FP_PUT_BACK_SAME}" -le 1 ]; then
+    if [ -x "$fp_bin" ]; then
         if _fp_run_fp "$home" "$fp_bin" backup --skip-core "$out" </dev/null && [ -s "$out" ]; then
             made=1
         elif [ -n "${_FP_STACK_OWNER:-}" ] && _fp_root_may_run "$home" "$fp_bin"; then
@@ -825,7 +832,12 @@ fp_backup_before_database_move() {
         # Another name: this one is a plain copy, which fp restore cannot read.
         out="${home}/backups/files-before-database-${stamp}.tar.gz"
         log_info "copying the records' files without fp"
-        if _fp_copy_record_files "$home" "$out"; then made=2; fi
+        if _fp_copy_record_files "$home" "$out"; then
+            made=2
+            if docker volume inspect falconpulsar-postgres-data >/dev/null 2>&1; then
+                log_warn "that copy holds the files only; what is in the database already stays there and is not in it"
+            fi
+        fi
     fi
     if [ "$made" = "0" ]; then
         rm -f "$out" 2>/dev/null || true
@@ -874,7 +886,7 @@ EOF_SQL
 # Returns 0 to go on, 1 to stop. Does nothing when the database has no volume
 # yet: nothing can have been copied into it.
 fp_check_second_database_move() {
-    local home="$1" profiles="${2:-}" path copies line found="" copied
+    local home="$1" profiles="${2:-}" path copies line found=""
     _fp_database_move_pending "$home" || return 0
     docker volume inspect falconpulsar-postgres-data >/dev/null 2>&1 || return 0
     # The database alone is started, to be asked. The services are untouched.
@@ -900,16 +912,6 @@ fp_check_second_database_move() {
     done <<EOF_PATHS
 $(_fp_legacy_store_paths "$home")
 EOF_PATHS
-    if [ -n "$found" ] && [ -z "${FP_DATABASE_MOVE:-}" ]; then
-        copied="$found"; found=""
-        while IFS= read -r path; do
-            [ -n "$path" ] || continue
-            if _fp_was_put_back "$path"; then log_info "${path}: put back by an upgrade that failed and not changed since; the database holds it"
-            else found="${found}${path}"$'\n'; fi
-        done <<EOF_FOUND
-${copied}
-EOF_FOUND
-    fi
     [ -n "$found" ] || return 0
     if [ "${FP_DATABASE_MOVE:-}" = "use-database" ]; then
         log_warn "FP_DATABASE_MOVE=use-database: the record in the database is used. These files stay where they are and are not read:"
@@ -1012,82 +1014,19 @@ EOF_NAMES
     return 0
 }
 
-# The files a failed upgrade put back, as they were then: one "<sum> <path>" a
-# line. The database holds the copy made from exactly these, and the upgrade
-# left the new services running on it. So a file that is still the same has
-# nothing the database lacks, and the next run needs no answer about it.
-_fp_put_back_list() { printf '%s/backups/.put-back-after-failed-move\n' "$1"; }
-_fp_store_sum() {
-    local part
-    for part in "$1" "$1-wal" "$1-journal"; do
-        if [ -f "$part" ]; then cksum < "$part" 2>/dev/null || return 1; else echo none; fi
-    done | tr ' \n' '__'
-}
-# Asked at the start of an upgrade: the backup may open a file and tidy its
-# journal into it, which changes the bytes and not the record.
-_FP_PUT_BACK_SAME=""
-_fp_remember_put_back() { # <home>
-    local list path; list="$(_fp_put_back_list "$1")"
-    _FP_PUT_BACK_SAME=$'\n'
-    [ -f "$list" ] || return 0
-    while IFS= read -r path; do
-        [ -f "$path" ] || continue
-        if grep -qxF -- "$(_fp_store_sum "$path") $path" "$list" 2>/dev/null; then _FP_PUT_BACK_SAME="${_FP_PUT_BACK_SAME}${path}"$'\n'; fi
-    done <<EOF_PATHS
-$(_fp_legacy_store_paths "$1")
-EOF_PATHS
-}
-_fp_was_put_back() { case "$_FP_PUT_BACK_SAME" in *$'\n'"$1"$'\n'*) return 0 ;; esac; return 1; }
-
-# fp_restore_legacy_store_files <home> <since>
-# Puts back, under its own name, each file a service renamed at or after
-# <since> (a UTC time written like the one in the name: 20261204T124033Z), with
-# the journal that was renamed beside it. A file that is there under its own
-# name is never replaced. Prints how many files it put back.
-fp_restore_legacy_store_files() {
-    local home="$1" since="$2" path kept stamp rest count=0 back="" list kept_list
-    while IFS= read -r path; do
-        [ -n "$path" ] || continue
-        [ -e "$path" ] && continue
-        for kept in "${path}".migrated-*; do
-            [ -f "$kept" ] || continue
-            rest="${kept#"${path}.migrated-"}"
-            stamp="${rest%%-*}"
-            # Same length and letters: comparing the text compares the times.
-            if [ "${#stamp}" -ne "${#since}" ] || [[ "$stamp" < "$since" ]]; then continue; fi
-            rest="${rest#"$stamp"}"
-            if [ -e "${path}${rest}" ]; then continue; fi
-            if mv "$kept" "${path}${rest}"; then count=$((count + 1)); fi
-        done
-        if [ -f "$path" ]; then back="${back}$(_fp_store_sum "$path") ${path}"$'\n'; fi
-    done <<EOF_PATHS
-$(_fp_legacy_store_paths "$home")
-EOF_PATHS
-    if [ -n "$back" ]; then
-        # Made new, never written through a link.
-        list="$(_fp_put_back_list "$home")"
-        mkdir -p "${list%/*}" 2>/dev/null || true
-        if kept_list="$(cat "$list" 2>/dev/null)" && [ -n "$kept_list" ]; then back="${back}${kept_list}"$'\n'; fi
-        rm -f "$list" 2>/dev/null || true
-        ( set -C; umask 077; printf '%s' "$back" > "$list" ) 2>/dev/null || true
-    fi
-    printf '%s\n' "$count"
-}
-
-# fp_database_move_failed <home>
+# fp_database_move_failed
 # Called when the upgrade fails after the services were started with the
-# database for the first time. Does nothing on any other upgrade.
+# database for the first time. Says where the records are; changes nothing.
+# The new containers stay, and what they copied is in the database, so the
+# files keep the names the services gave them: put back, they would be a
+# second record beside the one in use. fp rollback sees to it that the older
+# software finds its records.
 _FP_DB_MOVE_SINCE=""
 fp_database_move_failed() {
-    local home="$1" since="$_FP_DB_MOVE_SINCE" count
-    [ -n "$since" ] || return 0
+    [ -n "$_FP_DB_MOVE_SINCE" ] || return 0
     _FP_DB_MOVE_SINCE=""
-    count="$(fp_restore_legacy_store_files "$home" "$since")"
-    if [ "${count:-0}" -gt 0 ]; then
-        log_warn "The upgrade failed after the services' records were copied into the database."
-        log_warn "${count} file(s) are back under their own names, as the previous version reads them."
-        log_warn "The copy in the database is kept. A service that finds its record there uses it and leaves its file alone."
-    fi
+    log_warn "The upgrade failed while the services were being started with the database. Run it again when the cause is solved: it goes on from here."
+    log_warn "Records already copied are in the database; the files they came from are kept in their folders as <name>.migrated-<time>."
     if [ -n "$_FP_DB_MOVE_BACKUP" ]; then
         case "${_FP_DB_MOVE_BACKUP##*/}" in
             files-*) log_warn "The copy of the files made before the move: ${_FP_DB_MOVE_BACKUP} (a tar archive; its paths start at /)" ;;
@@ -1119,16 +1058,14 @@ fp_try_upgrade_fastpath() {
     _FP_DB_MOVE_SINCE=""
     _FP_ROLLBACK_FP=""
     _FP_STOPPED_SERVICES=""
-    _fp_remember_put_back "$1"
     # Ctrl-C, or a session that drops: what was stopped runs again.
     trap 'trap - INT TERM HUP; fp_on_fatal "the installer was interrupted"; exit 130' INT TERM HUP
     _fp_upgrade_fastpath_run "$@" || rc=$?
     trap - INT TERM HUP
     # Stopped for the backup, and no container was replaced after it.
     if [ "$rc" -ne 0 ]; then fp_restart_stopped_services; fi
-    # A failure after the services' first start with the database: their
-    # files go back under their own names (nothing happens otherwise).
-    if [ "$rc" -eq 2 ]; then fp_database_move_failed "$1"; fi
+    # A failure after the services' first start with the database.
+    if [ "$rc" -eq 2 ]; then fp_database_move_failed; fi
     # The rollback point taken before the first change learns how it went.
     if [ "$rc" -eq 0 ]; then fp_settle_rollback_point "$1" ""; fi
     if [ "$rc" -eq 2 ]; then fp_settle_rollback_point "$1" "the installer's upgrade in place did not finish"; fi
@@ -1332,6 +1269,7 @@ _fp_upgrade_fastpath_run() {
     # (FP_API_KEY / FP_GATEWAY_SECRET / FP_BRIDGE_TOKEN / FP_MCP_TOKEN) always carry
     # forward. Only missing pieces are provisioned.
     if [ -f "${home}/.env" ]; then
+        _fp_end_env_line "${home}/.env"
         # Legacy .env compat: scrub FP_AI_GATEWAY_ENABLED=false left by
         # the retired opt-out prompt. Current code never reads the key,
         # but older fp / tray binaries still do — force it true so they
@@ -1454,6 +1392,7 @@ _fp_upgrade_fastpath_run() {
             data_dir="$(_fp_env_value "${home}/.env" FP_DATA_DIR)"
             [ -n "$data_dir" ] && gw_data_dir="$(dirname "$data_dir")/ai-gateway-data"
         fi
+        case "$gw_data_dir" in ""|/*) ;; *) gw_data_dir="${home}/${gw_data_dir}" ;; esac
         if [ -n "$gw_data_dir" ] && [ ! -d "$gw_data_dir" ]; then
             mkdir -p "$gw_data_dir" || die "could not create ${gw_data_dir}"
             local env_uid env_gid
@@ -1475,6 +1414,7 @@ _fp_upgrade_fastpath_run() {
             eng_base_dir="$(_fp_env_value "${home}/.env" FP_DATA_DIR)"
             [ -n "$eng_base_dir" ] && eng_data_dir="$(dirname "$eng_base_dir")/ai-engine-data"
         fi
+        case "$eng_data_dir" in ""|/*) ;; *) eng_data_dir="${home}/${eng_data_dir}" ;; esac
         if [ -n "$eng_data_dir" ] && [ ! -d "$eng_data_dir" ]; then
             mkdir -p "$eng_data_dir" || die "could not create ${eng_data_dir}"
             local eng_uid eng_gid
@@ -1492,7 +1432,11 @@ _fp_upgrade_fastpath_run() {
         if grep -q '^FP_COPILOT_ENABLED=true' "${home}/.env" 2>/dev/null; then
             local cop_data_dir
             cop_data_dir="$(_fp_env_value "${home}/.env" FP_COPILOT_DATA_DIR)"
-            [ -z "$cop_data_dir" ] && cop_data_dir="${home}/copilot-data"
+            if [ -z "$cop_data_dir" ]; then
+                cop_data_dir="$(_fp_env_value "${home}/.env" FP_DATA_DIR)"
+                cop_data_dir="$(dirname "${cop_data_dir:-${home}/data}")/copilot-data"
+            fi
+            case "$cop_data_dir" in /*) ;; *) cop_data_dir="${home}/${cop_data_dir}" ;; esac
             if [ ! -d "$cop_data_dir" ]; then
                 mkdir -p "$cop_data_dir" || die "could not create ${cop_data_dir}"
                 local cop_uid cop_gid
@@ -1598,7 +1542,7 @@ _fp_upgrade_fastpath_run() {
     # From here Compose starts every service itself.
     _FP_STOPPED_SERVICES=""
     # From here a service may copy its files into the database and rename
-    # them: remember the time, to put back the ones renamed after it.
+    # them: remember the time, so that a failure from here on can say where they are.
     if [ "$db_move_pending" = "1" ]; then _FP_DB_MOVE_SINCE="$(date -u +%Y%m%dT%H%M%SZ)"; fi
     # shellcheck disable=SC2086
     ( cd "$home" && docker compose $_fp_profiles up -d ) || return 2
@@ -1734,7 +1678,7 @@ _fp_upgrade_fastpath_run() {
     gw_port="${gw_port:-${FP_GATEWAY_PORT:-7436}}"
     if declare -f fp_wait_for_gateway_ready >/dev/null 2>&1; then
         if ! fp_wait_for_gateway_ready "${gw_port}"; then
-            fp_database_move_failed "$home"
+            fp_database_move_failed
             die "the AI Gateway did not become healthy — inspect: docker logs falconpulsar-ai-gateway"
         fi
     fi

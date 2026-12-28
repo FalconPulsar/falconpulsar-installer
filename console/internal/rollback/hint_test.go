@@ -34,4 +34,13 @@ func TestMoveBackupHintNamesTheNewestArchive(t *testing.T) {
 	if !strings.Contains(got, "not Core's data") {
 		t.Fatalf("the hint says what the archive does not hold: %q", got)
 	}
+	// The installer's own copy counts too: by its time, not by its name.
+	for name, named := range map[string]bool{"files-before-database-20261203T000000Z.tar.gz": false, "files-before-database-20261206T000000Z.tar.gz": true} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := moveBackupHint(home); strings.Contains(got, name) != named || strings.Contains(got, "do not read") && !named && !strings.Contains(got, "20261206") {
+			t.Fatalf("%s: %q", name, got)
+		}
+	}
 }

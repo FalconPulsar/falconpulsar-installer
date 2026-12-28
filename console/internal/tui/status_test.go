@@ -108,6 +108,13 @@ func TestUpdateCheckTextShowsTheWholeRegistryError(t *testing.T) {
 			t.Errorf("update panel lacks %q:\n%s", want, okText)
 		}
 	}
+	// An update only the installer can bring is not offered for applying.
+	ok.InstallerTooOld = true
+	ok.Components = append(ok.Components, actions.ComponentUpdateStatus{Name: "AI Engine", LocalDigest: "a", NeedsInstaller: []string{"postgres"}})
+	if tooOld := visible(updateCheckText(ok)); !strings.Contains(tooOld, "needs the installer (postgres)") ||
+		!strings.Contains(tooOld, "the installer adds it") || strings.Contains(tooOld, "apply now") {
+		t.Errorf("update panel does not send the operator to the installer:\n%s", tooOld)
+	}
 	if n := strings.Count(text, "\n"); n+1 > 34 {
 		t.Errorf("update panel is %d lines, the window shows 34", n+1)
 	}

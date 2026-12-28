@@ -11,9 +11,9 @@ package databackup
 // that: which files there are, what the database already holds, and putting
 // the files back under their own names when the update fails.
 //
-// The same rules are in the installer's upgrade (shared/lib/existing.sh,
-// "fp_backup_before_database_move" and the functions after it). Keep the two
-// in step.
+// The installer's upgrade has the same rules for the first two
+// (shared/lib/existing.sh, "fp_backup_before_database_move" and the functions
+// after it): keep them in step. It does not put files back.
 
 import (
 	"context"

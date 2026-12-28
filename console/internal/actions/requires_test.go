@@ -186,6 +186,10 @@ func TestAnOldComposeFileStopsTheUpdate(t *testing.T) {
 			if c.unmet > 0 && !strings.Contains(UnmetRequirementsMessage(unmet), "Upgrade in place") {
 				t.Error("the message does not say what to run")
 			}
+			// The check says it too, not only --apply.
+			if res := CheckImageUpdates(context.Background()); res.InstallerTooOld != (c.unmet > 0) {
+				t.Errorf("fp update: installer too old = %v", res.InstallerTooOld)
+			}
 		})
 	}
 	compose, err := os.ReadFile(filepath.Join("..", "..", "..", "shared", "compose.yml"))

@@ -257,6 +257,7 @@ func CheckImageUpdates(ctx context.Context) UpdateCheckResult {
 	}
 
 	hub := &hubProbe{}
+	lacking := len(stackLacks()) > 0
 	for _, spec := range componentsForCheck() {
 		row := ComponentUpdateStatus{Name: spec.displayName}
 		ref := componentImageRef(registry, tag, spec.imageBaseName)
@@ -281,9 +282,10 @@ func CheckImageUpdates(ctx context.Context) UpdateCheckResult {
 				out.Any = true
 			}
 			// Only an image that differs from the running one can bring a
-			// new requirement, so the second registry call is spent there.
+			// new requirement, so the second registry call is spent there,
+			// and on a stack that may already run an image it cannot serve.
 			// A stopped stack is covered by the same check in ApplyUpdates.
-			if row.UpdateAvailable {
+			if row.UpdateAvailable || lacking {
 				if missing := missingRequirements(remoteRequirements(ctx, ref)); len(missing) > 0 {
 					row.NeedsInstaller = missing
 					out.InstallerTooOld = true

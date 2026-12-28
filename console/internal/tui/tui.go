@@ -962,6 +962,8 @@ func updateCheckText(res actions.UpdateCheckResult) string {
 					fmt.Fprintf(&b, "       [#6B7280]%s[-]\n", tview.Escape(line))
 				}
 			}
+		case len(comp.NeedsInstaller) > 0:
+			fmt.Fprintf(&b, "  [#F59E0B]![-]  %-*s needs the installer (%s)\n", nameW, comp.Name, tview.Escape(strings.Join(comp.NeedsInstaller, ", ")))
 		case comp.UpdateAvailable:
 			fmt.Fprintf(&b, "  [#10B981]↑[-]  %-*s update available\n", nameW, comp.Name)
 			fmt.Fprintf(&b, "       local:  %s\n", shortDigestForTUI(comp.LocalDigest))
@@ -1018,6 +1020,12 @@ func updateCheckText(res actions.UpdateCheckResult) string {
 		}
 		fmt.Fprintln(&b)
 		fmt.Fprintln(&b, "[#6B7280]Press [::b]r[-:-:-] to retry, [::b]Esc[-:-:-] to close.[-]")
+	case res.InstallerTooOld:
+		for _, line := range actions.WrapText("This installation lacks something the published images need, and only the installer adds it. Run the current installer and choose Upgrade in place:", updateModalText) {
+			fmt.Fprintln(&b, line)
+		}
+		fmt.Fprintf(&b, "  [#6B7280]%s[-]\n", res.InstallerReleaseURL)
+		fmt.Fprintln(&b, "[#6B7280]Press [::b]Esc[-:-:-] to close.[-]")
 	case res.Any:
 		mode := actions.UpdateMode()
 		if mode == "auto" {
@@ -1052,7 +1060,7 @@ func (a *App) pushUpdateCheckModal(res actions.UpdateCheckResult, text string) {
 	// operator pressed it, and the dialog sat there. Esc was the only key
 	// that answered, so the update looked impossible to apply.
 	apply := func() bool {
-		if res.Any && !res.AnyError {
+		if res.Any && !res.AnyError && !res.InstallerTooOld {
 			// Drop the panel first: applyUpdates suspends the TUI to run
 			// the pull, and coming back to a list that still says
 			// "update available" reads as though nothing happened.
@@ -1109,7 +1117,7 @@ func (a *App) pushUpdateCheckModal(res actions.UpdateCheckResult, text string) {
 	switch {
 	case res.AnyError:
 		hint = "Enter or r: retry · Esc: close"
-	case res.Any:
+	case res.Any && !res.InstallerTooOld:
 		hint = "Enter or a: apply now · Esc: close"
 	}
 	a.pushModalHint("Check for updates", tv, updateModalWidth, contentH, hint)
@@ -1118,7 +1126,7 @@ func (a *App) pushUpdateCheckModal(res actions.UpdateCheckResult, text string) {
 	// no probe errors, and the modal is still on top after 30s. Operator
 	// can press Esc to cancel during the countdown; that removes the
 	// modal which is what the goroutine checks.
-	if res.Any && !res.AnyError && actions.UpdateMode() == "auto" {
+	if res.Any && !res.AnyError && !res.InstallerTooOld && actions.UpdateMode() == "auto" {
 		go func() {
 			time.Sleep(30 * time.Second)
 			a.tv.QueueUpdateDraw(func() {

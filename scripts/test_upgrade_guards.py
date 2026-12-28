@@ -132,6 +132,7 @@ docker() {
     stop) for a; do n="$a"; done; echo "stop $n" >> "$DIR/did"; [ "${NOSTOP:-}" != "$n" ] || return 1; echo "exited none 0" > "$DIR/state-$n" ;;
     start) echo "start $2" >> "$DIR/did" ;;
     compose) echo "${SERVICES:-ai-gateway ai-engine copilot}" | tr ' ' '\n' ;;
+    volume) return 1 ;;
     *) echo "docker $*" >> "$DIR/did" ;;
   esac
 }
@@ -237,7 +238,7 @@ docker() {
             (home / 'data').symlink_to(Path(tmp) / 'disk/data')
             for env in (f'FP_DATA_DIR={home}/data\r\n', f'FP_DATA_DIR="{home}/data"\n', f"FP_DATA_DIR='{home}/data/'\n",
                         f'FP_DATA_DIR={home}/data\nFP_COPILOT_DATA_DIR={home}/data-x/../copilot-data\n',
-                        f'FP_DATA_DIR={home}/data\nFP_GATEWAY_DATA_DIR=./ai-gateway-data\n'):
+                        f'FP_DATA_DIR={home}/data\nFP_GATEWAY_DATA_DIR=./ai-gateway-data\n', 'FP_DATA_DIR=./data\n'):
                 with self.subTest(env=env):
                     (home / 'data-x').mkdir(exist_ok=True)
                     (home / '.env').write_bytes(env.encode())
@@ -288,6 +289,8 @@ docker() {
             with (home / '.env').open('a') as env: env.write('FP_UID=1500\nFP_GID=1501\n')
             out = self.shell(call).stdout
             self.assertIn('rc:0', out)
+            (home / '.env').write_text('FP_DATA_DIR=./data\nFP_UID=1500\nFP_GID=1501\n')
+            self.assertIn(f'source={home}/./data,', self.shell(call).stdout)
             self.assertIn(f'--mount type=bind,source={home}/data,target=/data,readonly --user 1500:1501', out)
 
     def test_a_published_script_asks_the_terminal_when_it_is_piped(self):
@@ -327,42 +330,42 @@ docker() {
             self.assertIn('rc:0', result.stdout)
             self.assertIn('no backup is made', result.stderr)
 
-    def test_a_failed_upgrade_puts_back_only_the_files_it_renamed(self):
+    def test_a_failed_upgrade_leaves_one_record_and_the_next_run_goes_on(self):
+        # The new services stay and work on the database: a file put back
+        # beside it would be a second record, and a question at the next run.
         with tempfile.TemporaryDirectory() as tmp:
-            home = self.stack(tmp, files=(
-                'ai-gateway-data/conversations.db.migrated-20261204T124033Z',       # this upgrade
-                'ai-gateway-data/ssr.db.migrated-20261101T000000Z',                 # an earlier one
-                'ai-gateway-data/proposals.db.migrated-20261204T124040Z',           # its name is taken
-                'ai-gateway-data/proposals.db',
-                'ai-engine-data/db/fp-agentics.db.migrated-20261204T124030Z',
-                'ai-engine-data/db/fp-agentics.db.migrated-20261204T124030Z-journal',
-                'copilot-data/command-center.db.migrated-20261204T124029Z'))
-            (home / 'ai-gateway-data/proposals.db').write_text('in use')
-            result = self.shell(self.LOGS + f'_FP_DB_MOVE_SINCE=20261204T124000Z; _FP_DB_MOVE_BACKUP=/b.tar.gz; fp_database_move_failed "{home}"')
-            self.assertEqual(result.returncode, 0, result.stderr)
-            names = sorted(str(f.relative_to(home)) for f in home.rglob('*.db*'))
-            self.assertEqual(names, [
-                'ai-engine-data/db/fp-agentics.db', 'ai-engine-data/db/fp-agentics.db-journal',
-                'ai-gateway-data/conversations.db',
-                'ai-gateway-data/proposals.db', 'ai-gateway-data/proposals.db.migrated-20261204T124040Z',
-                'ai-gateway-data/ssr.db.migrated-20261101T000000Z',
-                'copilot-data/command-center.db'])
-            self.assertEqual((home / 'ai-gateway-data/proposals.db').read_text(), 'in use')
-            self.assertIn('4 file(s) are back', result.stderr)
+            home = self.stack(tmp, files=('ai-gateway-data/conversations.db.migrated-20261204T124033Z',
+                                          'copilot-data/command-center.db'))
+            before = sorted(home.rglob('*'))
+            result = self.shell(self.LOGS + '_fp_upgrade_fastpath_run() { _FP_DB_MOVE_SINCE=20261204T124000Z; _FP_DB_MOVE_BACKUP=/b.tar.gz; return 2; }\n'
+                                f'fp_try_upgrade_fastpath "{home}"')
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('Run it again', result.stderr)
             self.assertIn('/b.tar.gz', result.stderr)
-            # An upgrade that moved nothing says nothing and touches nothing.
-            quiet = self.shell(self.LOGS + f'_FP_DB_MOVE_SINCE=""; fp_database_move_failed "{home}"')
+            self.assertEqual(sorted(home.rglob('*')), before)
+            again, _ = self.second(home, 'gateway|conversations.db\ncopilot|0')
+            self.assertIn('rc:0', again.stdout, again.stderr)
+            # An upgrade that moved nothing says nothing.
+            quiet = self.shell(self.LOGS + '_FP_DB_MOVE_SINCE=""; fp_database_move_failed')
             self.assertEqual((quiet.returncode, quiet.stderr), (0, ''))
+
+    def test_a_setting_is_not_glued_to_a_last_line_without_a_newline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / '.env'
+            for text in ('FP_GID=1000', 'FP_GID=1000\n'):
+                env.write_text(text)
+                self.shell(self.LOGS + f'port_in_use() {{ return 1; }}; fp_migrate_ui_port_80 "{tmp}"')
+                self.assertEqual(env.read_text(), 'FP_GID=1000\nFP_UI_PORT=80\n')
 
     DOCKER = ('docker() { case "$1" in volume) return "${VOL:-0}";; compose) echo up >> "$CALLS"; return 0;;\n'
               '  exec) cat >/dev/null; printf "%s\\n" "$COPIES"; return "${EXEC:-0}";; *) echo "running healthy";; esac; }\n'
               'log_error() { echo "$*" >&2; }\n')
 
-    def second(self, home, copies, env='', then=':'):
+    def second(self, home, copies, env=''):
         calls = Path(home).parent / 'calls'
         calls.write_text('')
         result = self.shell(self.LOGS + self.DOCKER + f'CALLS="{calls}"; COPIES="{copies}"; {env}\n'
-                            f'_fp_remember_put_back "{home}"; {then}; fp_check_second_database_move "{home}" ""; echo "rc:$?"')
+                            f'fp_check_second_database_move "{home}" ""; echo "rc:$?"')
         return result, calls.read_text()
 
     def test_a_second_attempt_stops_and_names_the_files_the_database_already_holds(self):
@@ -376,30 +379,6 @@ docker() {
             self.assertIn('FP_DATABASE_MOVE=use-files', result.stderr)
             named = [line.strip() for line in result.stderr.splitlines() if line.startswith('  /')]
             self.assertEqual(named, [f'{home}/ai-gateway-data/conversations.db', f'{home}/ai-engine-data/db/fp-agentics.db'])
-
-    def test_a_second_attempt_asks_nothing_about_files_a_failed_upgrade_put_back(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            home = self.stack(tmp, files=('ai-gateway-data/conversations.db.migrated-20261204T124033Z',
-                                          'ai-gateway-data/ssr.db.migrated-20261204T124033Z'))
-            for _ in range(2):      # failing twice forgets nothing
-                self.shell(self.LOGS + f'_FP_DB_MOVE_SINCE=20261204T124000Z; fp_database_move_failed "{home}"')
-            copies = 'gateway|conversations.db\ngateway|ssr.db'
-            result, _ = self.second(home, copies)
-            self.assertIn('rc:0', result.stdout, result.stderr)
-            # The upgrade's own backup may tidy a journal into the file.
-            result, _ = self.second(home, copies, then=f'echo tidied > "{home}/ai-gateway-data/ssr.db"')
-            self.assertIn('rc:0', result.stdout, result.stderr)
-            self.shell(f'cp "{home}/ai-gateway-data/conversations.db" "{home}/ai-gateway-data/ssr.db"')
-            # fp, which may do that, is not asked for a backup of such files.
-            self.fake_fp(home, 'echo asked > "$FP_HOME/asked"; exit 1\n')
-            result = self.shell(self.states(tmp) + f'_fp_remember_put_back "{home}"; fp_backup_before_database_move "{home}"; echo "rc:$?"')
-            self.assertIn('rc:0', result.stdout, result.stderr)
-            self.assertFalse((home / 'asked').exists())
-            # The previous version ran in between and wrote to one of them.
-            (home / 'ai-gateway-data/ssr.db').write_text('new work')
-            result, _ = self.second(home, copies)
-            self.assertIn('rc:1', result.stdout)
-            self.assertEqual([l.strip() for l in result.stderr.splitlines() if l.startswith('  /')], [f'{home}/ai-gateway-data/ssr.db'])
 
     def test_a_second_attempt_goes_on_when_the_operator_chose_the_database(self):
         with tempfile.TemporaryDirectory() as tmp:

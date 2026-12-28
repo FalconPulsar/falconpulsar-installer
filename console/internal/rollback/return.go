@@ -221,6 +221,12 @@ func (w world) returnTo(ctx context.Context, o ReturnOptions) error {
 			if dbAside != "" {
 				asides = append(asides, dbAside)
 			}
+		} else if !p.has(databaseService) {
+			// The older software reads its records from the services' files, and
+			// the newer renamed those it copied into the database.
+			if n := databackup.RestoreLegacyStoreFiles(env, p.CreatedAt.UTC().Format(databackup.MoveStampLayout)); n > 0 {
+				fmt.Fprintf(w.stdout, "%d file(s) the newer software had copied into its database are back under their own names, as they were at the update.\n", n)
+			}
 		}
 	}
 	for _, s := range only {
@@ -385,6 +391,16 @@ func pointProfiles(base []string, p *Point) []string {
 		}
 	}
 	return out
+}
+
+// has reports whether the point's stack ran the service.
+func (p *Point) has(service string) bool {
+	for _, s := range p.Services {
+		if s.Name == service {
+			return true
+		}
+	}
+	return false
 }
 
 // checkImages proves every image of the point is still here, and is the image
@@ -883,15 +899,25 @@ func Forget(ctx context.Context, yes, interactive bool, stdin io.Reader, stdout,
 // backup key it is the only archive from before that update.
 func moveBackupHint(home string) string {
 	found, _ := filepath.Glob(filepath.Join(home, "backups", "before-database-*.tar.gz"))
+	files, _ := filepath.Glob(filepath.Join(home, "backups", "files-before-database-*.tar.gz"))
+	found = append(found, files...)
 	if len(found) == 0 {
 		return ""
 	}
-	sort.Strings(found)
+	made := func(path string) string { // the time in the name
+		_, stamp, _ := strings.Cut(filepath.Base(path), "before-database-")
+		return stamp
+	}
+	sort.Slice(found, func(i, j int) bool { return made(found[i]) < made(found[j]) })
 	newest := found[len(found)-1]
 	st, err := os.Stat(newest)
 	if err != nil {
 		return ""
 	}
-	return fmt.Sprintf(". An archive made before the services' records moved into the database is here: %s (made %s; it holds those records, not Core's data)",
-		newest, st.ModTime().Format("2006-01-02 15:04"))
+	how := ""
+	if strings.HasPrefix(filepath.Base(newest), "files-") {
+		how = "; a plain tar, not for --data or fp restore: tar -C / -xzf unpacks it in place"
+	}
+	return fmt.Sprintf(". An archive made before the services' records moved into the database is here: %s (made %s; it holds those records, not Core's data%s)",
+		newest, st.ModTime().Format("2006-01-02 15:04"), how)
 }
